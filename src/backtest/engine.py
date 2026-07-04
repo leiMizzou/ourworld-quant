@@ -17,6 +17,9 @@ import pandas as pd
 from .costs import CostModel
 
 
+ST_LIMIT = 0.05
+
+
 def default_limit(code: str) -> float:
     """按代码前缀给涨跌停阈值(近似)。"""
     num = str(code).split(".")[0]
@@ -25,6 +28,23 @@ def default_limit(code: str) -> float:
     if num.startswith(("4", "8")):  # 北交所 30%
         return 0.30
     return 0.10
+
+
+def make_limit_fn(st_codes=frozenset(), base=default_limit):
+    """构造一个 get_limit(code) 回调:ST 股用 ±5%,其余按板块(base,默认 default_limit)。
+
+    传给 run_backtest(..., get_limit=make_limit_fn(st_codes)) 即可让 ST 股走 5% 涨跌停。
+
+    ⚠️ ST 状态随时间变化,st_codes 必须是**时点**名单(回测期内确为 ST 的代码)。把当前
+    ST 名单套到历史回测本身就是一种前视偏差 —— 需要点时 ST 数据落库后再使用;数据层暂无
+    点时 ST 名单前,引擎默认仍用 default_limit(不含 ST),不做有偏近似。
+    """
+    st = {str(c) for c in st_codes}
+
+    def _limit(code: str) -> float:
+        return ST_LIMIT if str(code) in st else base(code)
+
+    return _limit
 
 
 def run_backtest(
