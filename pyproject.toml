@@ -26,18 +26,13 @@ app = [
 test = [
   "pytest>=8.0",
 ]
-dev = [
-  "duckdb>=0.10",
-  "pyarrow>=14.0",
-  "akshare>=1.12",
-  "baostock>=0.8.8",
-  "tushare>=1.2.89",
-  "tqdm>=4.66",
-  "qrcode[pil]>=7.4",
-  "cryptography>=42",
-  "edge-tts>=6.1",
-  "pytest>=8.0",
+lint = [
+  "ruff>=0.6",
 ]
+# `dev` is the union of the other extras. Self-reference the project's own extras so the
+# lists never drift out of sync (previously they were hand-duplicated). Supported by pip
+# (>=21.2) and uv for same-project extra references.
+dev = ["ourworld-quant[data,app,test,lint]"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

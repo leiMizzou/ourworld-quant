@@ -27,9 +27,13 @@ jobs:
         # adapters (akshare/tushare/baostock) are NOT imported by tests, so we skip them
         # to keep CI fast and non-flaky. Imports resolve via repo root on sys.path
         # (the code is imported as `src.app.*`, matching `pythonpath = ["."]`).
+        #
+        # Versions are pinned by requirements-lock.txt (a `-c` constraints file), so CI
+        # resolves the exact same versions every run. Regenerate the lock with:
+        #   uv pip compile --universal --python-version 3.11 --extra dev pyproject.toml -o requirements-lock.txt
         run: |
           python -m pip install --upgrade pip
-          pip install numpy pandas duckdb pyarrow "qrcode[pil]" cryptography ruff
+          pip install -c requirements-lock.txt numpy pandas duckdb pyarrow "qrcode[pil]" cryptography ruff
 
       - name: Ruff (lint)
         run: ruff check src tests
