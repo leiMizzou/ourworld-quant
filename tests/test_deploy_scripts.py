@@ -4,6 +4,7 @@ import os
 import shutil
 import stat
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -86,6 +87,62 @@ class DeployScriptsTest(unittest.TestCase):
         self.assertIn('"$SYNC_REPORT_DATA" == "1"', text)
         self.assertIn('"$REPORT_ADJUST" != "$DATA_ADJUST" || "$REPORT_UNIVERSE_STATUS" != "$DATA_UNIVERSE_STATUS"', text)
         self.assertNotIn('--adjust "${OWQ_REPORT_ADJUST:-$APP_ADJUST}"', text)
+
+    def test_public_market_sync_sends_best_effort_failure_alert(self):
+        text = (ROOT / "deploy" / "sync-market-public.sh").read_text(encoding="utf-8")
+        # opt-in config knobs
+        self.assertIn('ALERT_WEBHOOK_URL="${OWQ_ALERT_WEBHOOK_URL:-}"', text)
+        self.assertIn('ALERT_ON_SUCCESS="${OWQ_ALERT_ON_SUCCESS:-0}"', text)
+        # a bounded, best-effort notifier that can never break the sync
+        self.assertIn("notify_alert()", text)
+        self.assertIn("--max-time", text)
+        # failure always alerts; success only when opted in; both live in the EXIT trap
+        on_exit_pos = text.index("on_exit()")
+        self.assertGreater(text.index("notify_alert failed"), on_exit_pos)
+        self.assertGreater(text.index("notify_alert succeeded"), on_exit_pos)
+        # the alert payload must not carry secrets, tokens, or env-file contents
+        payload_line = next(line for line in text.splitlines() if line.strip().startswith("payload="))
+        for forbidden in ("OWQ_SECRET", "OWQ_ENV_FILE", "TUSHARE", "SMTP", "$(cat"):
+            self.assertNotIn(forbidden, payload_line)
+
+    def test_public_market_sync_rotates_logs_before_doctor(self):
+        text = (ROOT / "deploy" / "sync-market-public.sh").read_text(encoding="utf-8")
+        self.assertIn("deploy/rotate-logs.sh", text)
+        rotate_pos = text.index("deploy/rotate-logs.sh")
+        doctor_pos = min(text.index("--doctor-strict"), text.index("--doctor"))
+        self.assertLess(rotate_pos, doctor_pos)
+
+    @unittest.skipUnless(HAS_ZSH, "requires zsh on PATH")
+    def test_rotate_logs_copy_truncates_oversized_logs_and_retains_recent(self):
+        script = ROOT / "deploy" / "rotate-logs.sh"
+        self.assertTrue(script.exists())
+        self.assertTrue(os.stat(script).st_mode & stat.S_IXUSR)
+        self.assertEqual(
+            subprocess.run(["zsh", "-n", str(script)], cwd=ROOT, capture_output=True, text=True).returncode,
+            0,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmpd = Path(tmp)
+            big = tmpd / "app.out.log"
+            small = tmpd / "app.err.log"
+            big.write_text("x" * 5000, encoding="utf-8")
+            small.write_text("keep-me\n", encoding="utf-8")
+            for i in range(1, 6):  # pre-existing archives that retention must trim
+                (tmpd / f"app.out.log.2026010{i}-000000.gz").write_bytes(b"old")
+            env = {
+                **os.environ,
+                "OWQ_LOG_DIR": str(tmpd),
+                "OWQ_LOG_MAX_BYTES": "1000",
+                "OWQ_LOG_KEEP": "2",
+            }
+            result = subprocess.run(["zsh", str(script)], cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # copy-truncate: the live file keeps its inode but is emptied
+            self.assertEqual(big.read_text(encoding="utf-8"), "")
+            # under-threshold log is left completely alone
+            self.assertEqual(small.read_text(encoding="utf-8"), "keep-me\n")
+            # retention keeps exactly KEEP archives (the fresh one plus the newest old)
+            self.assertEqual(len(sorted(tmpd.glob("app.out.log.*.gz"))), 2)
 
 
 if __name__ == "__main__":

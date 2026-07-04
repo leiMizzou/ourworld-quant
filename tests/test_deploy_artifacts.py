@@ -22,6 +22,7 @@ class DeployArtifactsTest(unittest.TestCase):
         for path in [
             ROOT / "deploy" / "check-public.sh",
             ROOT / "deploy" / "install-launchd.sh",
+            ROOT / "deploy" / "rotate-logs.sh",
             ROOT / "deploy" / "run-public-app.sh",
             ROOT / "deploy" / "sync-market-public.sh",
             ROOT / "deploy" / "uninstall-launchd.sh",
