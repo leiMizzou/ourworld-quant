@@ -243,6 +243,13 @@ def env_flag(name: str, default: bool = False) -> bool:
     return default
 
 
+def _is_loopback_host(host: str | None) -> bool:
+    """绑定地址是否仅本机可达。与 AppHandler.is_local_request 的主机集合保持一致:
+    非 loopback 绑定(如 --host 0.0.0.0 / OWQ_HOST)会让远程客户端可达,应视为公网。"""
+    h = (host or "").strip().lower()
+    return h in {"", "localhost", "127.0.0.1", "::1"} or h.startswith("127.")
+
+
 def sanitize_diagnostic_message(value: object, limit: int = 220) -> str:
     text = str(value)
     for name in SENSITIVE_ENV_NAMES:
@@ -7055,6 +7062,30 @@ def main(argv: list[str] | None = None) -> int:
         print(f"测试邮件已通过 {provider} 发送到 {email}")
         con.close()
         return 0
+    # Production hard-stop: refuse to bind and serve public traffic with a missing,
+    # default, or too-short OWQ_SECRET. A running server signs session + CSRF cookies
+    # with this key, so a publicly-known secret means anyone can forge them. "Public"
+    # here mirrors is_public_request()'s full signal set: the prod env markers AND a
+    # non-loopback bind host (e.g. --host 0.0.0.0 or OWQ_HOST), since binding off
+    # loopback exposes the server to remote clients regardless of the env flags. The
+    # --doctor/--backup/... subcommands above have already returned, so operators can
+    # still diagnose and back up with a bad secret — only *serving* is refused. Shares
+    # doctor.secret_is_safe with the /readyz app_secret gate so the two never disagree.
+    refresh_runtime_secret()
+    serving_public = (
+        doctor.production_mode()
+        or env_flag("OWQ_ENV_PRODUCTION")
+        or not _is_loopback_host(args.host)
+    )
+    if serving_public and not doctor.secret_is_safe(os.getenv("OWQ_SECRET", "")):
+        con.close()
+        print(
+            "拒绝启动:检测到生产/公网启动(非 loopback 绑定或生产环境标记),但未配置安全的 "
+            f"OWQ_SECRET(需非默认值且至少 {doctor.MIN_SECRET_LENGTH} 字符)。请设置 "
+            "OWQ_SECRET,或用 OWQ_SECRET_FILE 指向一个随机密钥文件后重试。",
+            file=sys.stderr,
+        )
+        return 2
     AppHandler.con = con
     # Serve with one SQLite connection per request (thread-per-request server). The
     # bootstrap connection above has already created/migrated the schema; each worker

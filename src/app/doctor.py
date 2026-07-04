@@ -47,6 +47,18 @@ def production_mode() -> bool:
     return env in {"prod", "production"} or public_base.startswith("https://")
 
 
+MIN_SECRET_LENGTH = 24
+
+
+def secret_is_safe(secret: str | None) -> bool:
+    """生产签名密钥安全的充要条件:已设置、非内置默认值、且长度足够。
+
+    server.main() 的启动闸门与本模块的 app_secret 体检共用这一判定,避免两处漂移。
+    """
+    value = (secret or "").strip()
+    return bool(value and value != DEFAULT_SECRET and len(value) >= MIN_SECRET_LENGTH)
+
+
 def parse_market_date(value: str | None) -> date | None:
     text = str(value or "").strip()
     if not text:
@@ -718,10 +730,16 @@ def check(con: sqlite3.Connection) -> list[dict[str, str]]:
     else:
         demo_participants_detail = "公开赛未发现演示/开发参赛账户"
 
+    if secret_is_safe(app_secret):
+        app_secret_detail = "OWQ_SECRET 已配置"
+    elif app_secret and app_secret != DEFAULT_SECRET and len(app_secret) < MIN_SECRET_LENGTH:
+        app_secret_detail = f"OWQ_SECRET 过短,生产环境至少需要 {MIN_SECRET_LENGTH} 字符"
+    else:
+        app_secret_detail = "生产环境必须设置非默认 OWQ_SECRET"
     add(
         "app_secret",
-        bool(app_secret and app_secret != DEFAULT_SECRET and len(app_secret) >= 24),
-        "OWQ_SECRET 已配置" if app_secret and app_secret != DEFAULT_SECRET else "生产环境必须设置非默认 OWQ_SECRET",
+        secret_is_safe(app_secret),
+        app_secret_detail,
         required=prod,
     )
     add(
