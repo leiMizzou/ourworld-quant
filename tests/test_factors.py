@@ -98,6 +98,21 @@ class NoLookAheadTest(unittest.TestCase):
             with self.subTest(factor=fn.__name__):
                 self._assert_no_lookahead(fn, close, window=5)
 
+    def test_amihud_has_no_lookahead(self):
+        # amihud 吃双面板(close+amount),截断时两个面板必须一起截。
+        rng = np.random.default_rng(7)
+        n, window = 40, 5
+        close = _frame(list(50 * np.cumprod(1 + rng.normal(0, 0.02, size=n))))
+        amount = _frame(list(np.abs(rng.normal(1e7, 2e6, size=n))))
+        full = F.amihud_illiq(close, amount, window=window)
+        for k in range(window, n):
+            trunc = F.amihud_illiq(close.iloc[: k + 1], amount.iloc[: k + 1], window=window)
+            a, b = full["A"].iloc[k], trunc["A"].iloc[k]
+            self.assertTrue(
+                (np.isnan(a) and np.isnan(b)) or np.isclose(a, b),
+                msg=f"amihud_illiq 在第 {k} 行存在前视:{a} != {b}",
+            )
+
 
 class ComputeDispatchTest(unittest.TestCase):
     def setUp(self):

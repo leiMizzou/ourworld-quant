@@ -24,8 +24,20 @@ class WinsorizeMadTest(unittest.TestCase):
         self.assertAlmostEqual(out.iloc[4], hi)          # outlier clipped down to the bound
         self.assertEqual(list(out.iloc[:4]), [1.0, 2.0, 3.0, 4.0])  # in-range untouched
 
-    def test_zero_mad_returns_row_unchanged(self):
+    def test_zero_mad_constant_row_unchanged(self):
         row = pd.Series([5.0, 5.0, 5.0, 5.0])
+        pd.testing.assert_series_equal(P.winsorize_mad(row), row)
+
+    def test_zero_mad_falls_back_to_quantile_clipping(self):
+        # 过半数值相同 → MAD=0,但孤立极端值仍要被压掉:退化为 1%/99% 分位截断。
+        row = pd.Series([5.0] * 200 + [100.0])
+        out = P.winsorize_mad(row, k=3.0)
+        self.assertAlmostEqual(out.iloc[-1], row.quantile(0.99))
+        self.assertLess(out.iloc[-1], 100.0)
+        self.assertTrue((out.iloc[:200] == 5.0).all())
+
+    def test_all_nan_row_survives_zero_mad_path(self):
+        row = pd.Series([np.nan, np.nan, np.nan])
         pd.testing.assert_series_equal(P.winsorize_mad(row), row)
 
     def test_symmetric_clipping_on_low_outlier(self):
