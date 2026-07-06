@@ -1,0 +1,15 @@
+version: 2
+updates:
+  # Python 依赖:每周检查一次安全/版本更新。
+  # requirements-lock.txt 由 uv pip compile 生成(见 ci.yml 注释),
+  # dependabot 的 PR 合并前应重新生成锁文件保持一致。
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+  # GitHub Actions 的 runner/action 版本也一并纳入每周检查。
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"

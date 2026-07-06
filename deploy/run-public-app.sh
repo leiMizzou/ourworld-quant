@@ -32,4 +32,11 @@ export OWQ_APP_BACKUP_DIR="${OWQ_APP_BACKUP_DIR:-data/backups}"
 export OWQ_HOST="${OWQ_HOST:-127.0.0.1}"
 export OWQ_PORT="${OWQ_PORT:-8081}"
 
+# 启动前轮转过大的运维日志:常驻 app 在 KeepAlive 下每次重启都会经过这里,
+# 即使没有安装 market-sync 定时任务,app 日志也不会无限增长。尽力而为,
+# 轮转失败绝不阻止 app 启动。
+if [[ -x deploy/rotate-logs.sh ]]; then
+  deploy/rotate-logs.sh || true
+fi
+
 exec .venv/bin/python -m src.app.server --host "$OWQ_HOST" --port "$OWQ_PORT"

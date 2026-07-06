@@ -12,8 +12,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.11 is the requires-python floor; 3.13 matches the maintainer's dev env.
-        python-version: ["3.11", "3.13"]
+        # 3.11 is the requires-python floor; 3.14 matches the maintainer's dev env
+        # (local .venv runs 3.14); 3.13 stays as a stable mid-point.
+        python-version: ["3.11", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
 
@@ -37,6 +38,16 @@ jobs:
 
       - name: Ruff (lint)
         run: ruff check src tests
+
+      - name: pip-audit (advisory only)
+        # requirements-lock.txt is the full universal lock (all extras, all
+        # platforms), so pip-audit may flag packages this deployment never
+        # installs; individual false positives must not block CI. Treat this
+        # step as a warning signal and review its output periodically.
+        continue-on-error: true
+        run: |
+          pip install pip-audit
+          pip-audit -r requirements-lock.txt
 
       - name: Unit tests
         run: python -m unittest discover -s tests -v

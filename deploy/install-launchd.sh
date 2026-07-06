@@ -48,6 +48,10 @@ install_agent() {
   chmod 755 "$launcher"
   xattr -c "$launcher" 2>/dev/null || true
   cp -f "$src" "$dest"
+  # 模板 plist 内所有仓库路径都写成 __OWQ_ROOT__ 占位符;下面的 PlistBuddy 会把
+  # ProgramArguments/日志路径/环境变量全部重写成本机实际值,这里先把占位符统一替换
+  # 成 ROOT_DIR,保证未来新增字段也不会把占位符原样装进 launchd。
+  /usr/bin/sed -i '' "s#__OWQ_ROOT__#${ROOT_DIR}#g" "$dest"
   /usr/libexec/PlistBuddy -c "Delete :ProgramArguments" "$dest" >/dev/null
   /usr/libexec/PlistBuddy -c "Add :ProgramArguments array" "$dest" >/dev/null
   /usr/libexec/PlistBuddy -c "Add :ProgramArguments:0 string /bin/zsh" "$dest" >/dev/null
@@ -91,3 +95,5 @@ if [[ "$INSTALL_MARKET_SYNC" == "1" ]]; then
 else
   echo "market sync launchd not installed; set OWQ_INSTALL_MARKET_SYNC=1 when deploy/public.env has data-source credentials."
 fi
+# launchd 运行的是 Application Support 里的脚本副本,不是仓库工作区的脚本。
+echo "NOTE: launchd runs private copies under '${SUPPORT_DIR}'. After editing any deploy/*.sh or deploy/public.env, rerun deploy/install-launchd.sh so launchd picks up the changes."

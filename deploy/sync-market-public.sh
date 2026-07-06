@@ -88,15 +88,24 @@ notify_alert() {
   local host_name ts payload
   host_name="$(hostname 2>/dev/null || echo unknown)"
   ts="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo '')"
-  payload="{\"service\":\"owq-market-sync\",\"state\":\"${alert_state}\",\"exit_code\":${alert_exit},\"host\":\"${host_name}\",\"at\":\"${ts}\"}"
-  curl -fsS --max-time "$ALERT_TIMEOUT" -H 'Content-Type: application/json' \
-    -X POST -d "$payload" "$ALERT_WEBHOOK_URL" >/dev/null 2>&1 || true
+  # 用 json.dumps 生成载荷,主机名等字段含引号/特殊字符也不会拼出非法 JSON。
+  payload="$("$PYTHON" -c 'import json, sys; print(json.dumps({"service": "owq-market-sync", "state": sys.argv[1], "exit_code": int(sys.argv[2]), "host": sys.argv[3], "at": sys.argv[4]}))' "$alert_state" "$alert_exit" "$host_name" "$ts" 2>/dev/null)" || return 0
+  # webhook URL 常含鉴权 token,不能出现在 curl argv(对 ps 可见);改经 stdin 的
+  # --config 传入。curl 配置的双引号字符串里反斜杠/双引号需转义,交给 python 处理。
+  OWQ_ALERT_URL_STDIN="$ALERT_WEBHOOK_URL" "$PYTHON" -c 'import os; u = os.environ["OWQ_ALERT_URL_STDIN"]; print("url = \"" + u.replace("\\", "\\\\").replace("\"", "\\\"") + "\"")' 2>/dev/null \
+    | curl -fsS --config - --max-time "$ALERT_TIMEOUT" -H 'Content-Type: application/json' \
+        -X POST -d "$payload" >/dev/null 2>&1 || true
 }
 
 SYNC_SUCCESS_RECORDED=0
 
 on_exit() {
   local exit_code="$?"
+  # 轮转体积过大的运维日志。放在 EXIT trap 里保证同步失败时也会轮转,
+  # 尽力而为,轮转失败绝不改变同步退出码。
+  if [[ -x deploy/rotate-logs.sh ]]; then
+    deploy/rotate-logs.sh || true
+  fi
   if [[ "$exit_code" == "0" ]]; then
     if [[ "$SYNC_SUCCESS_RECORDED" != "1" ]]; then
       record_sync_status succeeded "$exit_code" || true
@@ -178,11 +187,6 @@ fi
 
 if [[ "$SYNC_PRUNE_EMAIL_LOGIN" == "1" ]]; then
   "$PYTHON" -m src.app.server --prune-email-login-sessions
-fi
-
-# 轮转体积过大的运维日志(尽力而为,失败绝不影响同步结果)。
-if [[ -x deploy/rotate-logs.sh ]]; then
-  deploy/rotate-logs.sh || true
 fi
 
 if record_sync_status succeeded 0; then

@@ -145,8 +145,10 @@ ourworld-quant/
 │   ├── app/         # 本地社区模拟盘(邮箱验证/账号登录/账户/模拟交易/公开赛/论坛)
 │   ├── data/        # 数据管道(取数/清洗/存储 → DuckDB)
 │   ├── factors/     # 因子计算 + 单因子检验(IC/ICIR/分层/多空)
-│   ├── backtest/    # 回测引擎(T+1/涨跌停/费用/滑点)+ 策略
+│   ├── backtest/    # 回测引擎(T+1/涨跌停/费用/滑点)
+│   │   └── strategies/  # 策略实现(动量等)
 │   └── research/    # 多因子合成 → 组合 → 回测 闭环
+├── tests/           # 单元/集成测试(unittest,tests/test_*.py)
 ├── notebooks/       # 研究 notebook
 ├── README.md
 └── LICENSE

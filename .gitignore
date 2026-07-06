@@ -12,10 +12,15 @@ env/
 .ipynb_checkpoints/
 
 # ---- 数据(不要把行情数据/密钥提交上去!)----
-/data/
+# 用 /data/* 而不是 /data/:git 不会进入被整目录忽略的目录,
+# 只有逐项忽略时 !/data/.gitkeep 的白名单才会生效。
+/data/*
+!/data/.gitkeep
 /reports/
 *.parquet
-*.csv
+# CSV 只可能出现在 data/(已被 /data/* 覆盖)与 reports/(已被 /reports/ 覆盖),
+# 不再全局忽略 *.csv,避免误吞源码树里的小型测试夹具。
+/reports/*.csv
 *.h5
 *.db
 *.duckdb

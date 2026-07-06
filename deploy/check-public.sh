@@ -42,6 +42,16 @@ fail() {
   failures=$((failures + 1))
 }
 
+# 公网运维告警:market-sync 失败告警依赖 OWQ_ALERT_WEBHOOK_URL,默认关闭。
+# 未配置时给出 WARN 提示(不阻塞检查),避免"以为有告警实际没有"。
+check_alert_webhook_configured() {
+  if [[ -n "${OWQ_ALERT_WEBHOOK_URL:-}" ]]; then
+    ok "OWQ_ALERT_WEBHOOK_URL configured; market-sync failures will alert"
+  else
+    warn "OWQ_ALERT_WEBHOOK_URL not configured; market-sync failures will NOT send alerts. Set it in deploy/public.env for public deployments"
+  fi
+}
+
 require_command() {
   local name="$1"
   if command -v "$name" >/dev/null 2>&1; then
@@ -719,6 +729,8 @@ print -r -- "local=${LOCAL_BASE_URL}"
 
 require_command curl
 require_command "$PYTHON"
+
+check_alert_webhook_configured
 
 check_launchd_service "$APP_LABEL" "running"
 check_launchd_service_any "$SYNC_LABEL" "not running" "running"
