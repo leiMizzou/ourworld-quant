@@ -16,7 +16,7 @@ jobs:
         # (local .venv runs 3.14); 3.13 stays as a stable mid-point.
         python-version: ["3.11", "3.13", "3.14"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
