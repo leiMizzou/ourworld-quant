@@ -18,6 +18,7 @@ def get_logger(name: str = "owq.data") -> logging.Logger:
         h.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S"))
         logger.addHandler(h)
         logger.setLevel(logging.INFO)
+        logger.propagate = False  # 避免与 root logger 重复输出
     return logger
 
 
@@ -31,10 +32,12 @@ def normalize_code(code: str) -> str:
     已带后缀的(600000.SH / sh600000 / SH600000)也能识别。
     """
     c = str(code).strip().upper().replace(" ", "")
-    # 已是标准后缀
+    # 已是标准后缀(SS 为部分行情源对上交所的写法,映射到 SH;未知后缀直接报错)
     if "." in c:
         num, suf = c.split(".", 1)
-        suf = {"XSHG": "SH", "XSHE": "SZ"}.get(suf, suf)
+        suf = {"XSHG": "SH", "XSHE": "SZ", "SS": "SH"}.get(suf, suf)
+        if suf not in ("SH", "SZ", "BJ"):
+            raise ValueError(f"无法识别的交易所后缀: {code!r}")
         return f"{num.zfill(6)}.{suf}"
     # 前缀写法 sh600000 / SZ000001
     if c[:2] in ("SH", "SZ", "BJ"):
@@ -66,8 +69,24 @@ def to_tushare_code(code: str) -> str:
     return normalize_code(code)
 
 
+def _is_transient(exc: Exception) -> bool:
+    """只对网络/限流类瞬态错误重试;ValueError/KeyError 等程序性错误立即抛出。"""
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return True
+    # requests/urllib3 等第三方网络异常按类名/模块名判断,避免硬依赖
+    mro_names = {klass.__name__ for klass in type(exc).__mro__}
+    if mro_names & {"RequestException", "HTTPError", "Timeout", "ReadTimeout",
+                    "ConnectTimeout", "ConnectionError", "ChunkedEncodingError", "URLError"}:
+        return True
+    module = type(exc).__module__ or ""
+    return module.startswith(("requests", "urllib3", "urllib.error", "http.client"))
+
+
 def retry(fn: Callable[..., T]) -> Callable[..., T]:
-    """简单指数退避重试,用于包裹会触发限流/抖动的网络调用。"""
+    """简单指数退避重试,用于包裹会触发限流/抖动的网络调用。
+
+    仅重试瞬态网络类异常;最后一次失败后不再多 sleep 一个退避周期。
+    """
 
     @wraps(fn)
     def wrapper(*args, **kwargs) -> T:
@@ -76,10 +95,15 @@ def retry(fn: Callable[..., T]) -> Callable[..., T]:
             try:
                 return fn(*args, **kwargs)
             except Exception as exc:  # noqa: BLE001 - 网络层什么都可能抛
+                if not _is_transient(exc):
+                    raise
                 last_exc = exc
                 wait = config.RETRY_BACKOFF ** attempt
-                log.warning("%s 第 %d 次失败: %s — %.1fs 后重试", fn.__name__, attempt, exc, wait)
-                time.sleep(wait)
+                if attempt < config.MAX_RETRY:
+                    log.warning("%s 第 %d 次失败: %s — %.1fs 后重试", fn.__name__, attempt, exc, wait)
+                    time.sleep(wait)
+                else:
+                    log.warning("%s 第 %d 次失败(已达上限): %s", fn.__name__, attempt, exc)
         assert last_exc is not None
         raise last_exc
 

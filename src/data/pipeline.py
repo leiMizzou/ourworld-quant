@@ -6,11 +6,12 @@ import hashlib
 from pathlib import Path
 from typing import Iterable
 
+import duckdb
 import pandas as pd
 
 from . import clean, config, storage
 from .sources import get_source
-from .utils import log
+from .utils import log, normalize_code
 
 
 def sync_stock_list(source_name: str = "akshare") -> pd.DataFrame:
@@ -32,11 +33,19 @@ def _stable_code_rank(code: str) -> str:
 
 
 def normalize_codes(codes: Iterable[str]) -> list[str]:
+    """去空、去重,并统一成带交易所后缀的标准代码(000001 → 000001.SZ)。
+
+    不加后缀会导致增量查询打不到库内的 000001.SZ(增量失效),
+    且 000001 与 000001.SZ 同批会触发主键冲突中断整个 run。
+    """
     seen = set()
     normalized = []
     for raw in codes:
-        code = str(raw or "").strip().upper()
-        if not code or code in seen:
+        code = str(raw or "").strip()
+        if not code:
+            continue
+        code = normalize_code(code)
+        if code in seen:
             continue
         seen.add(code)
         normalized.append(code)
@@ -146,21 +155,15 @@ def codes_from_db(
         q += " WHERE status=?"
         params.append(normalized_status)
     q += " ORDER BY code"
-    if limit:
+    # representative 模式需要全量行做分层抽样,不能先 LIMIT 截断(也避免白查一次)
+    if limit and universe_mode != "representative":
         q += f" LIMIT {int(limit)}"
     with storage.connect(read_only=True) as con:
         try:
             rows = con.execute(q, params).fetchall()
-        except Exception:  # noqa: BLE001 - 表可能还没建
+        except duckdb.CatalogException:  # 表还没建
             return []
     if universe_mode == "representative":
-        if limit:
-            q = "SELECT code, status FROM stock_basic"
-            if normalized_status:
-                q += " WHERE status=?"
-            q += " ORDER BY code"
-            with storage.connect(read_only=True) as con:
-                rows = con.execute(q, params).fetchall()
         return _representative_codes([(r[0], r[1]) for r in rows], limit=limit)
     return normalize_codes(r[0] for r in rows)
 
@@ -181,25 +184,69 @@ def sync_daily(
     incremental: bool = True,
     flush_rows: int = 20000,
 ) -> dict:
-    """同步一批代码的日线。incremental=True 时只补每只股票库里最新日期之后的数据。"""
+    """同步一批代码的日线。
+
+    - incremental=True 时只补每只股票库里最新日期起(含当天)的数据:
+      增量起点取库内最后一天本身(而非 +1),重取最后一天以自愈盘中抓到的残缺 K 线,
+      靠 (code, date, adjust) 主键 REPLACE 覆盖。
+    - adjust='qfq' 时强制全量:前复权价格随每次分红送转整体重算,增量续接会混杂
+      不同复权基准;全量前先事务性删除该股票的旧 qfq 行。
+    - 全量模式(incremental=False)同样先按 (code, adjust) 事务性删除旧行再插入。
+    - stats:ok=成功取数,empty=返回空,fail=取数/入库失败,skipped=已最新跳过;
+      rows 为提交入库的行数(含对已有行的覆盖,不等于净新增)。
+    """
     start = start or config.DEFAULT_START
     adjust = adjust or config.DEFAULT_ADJUST
     storage.init_db()
+    codes = normalize_codes(codes)
+    force_full = adjust == "qfq"
+    if force_full and incremental:
+        log.info("adjust=qfq 复权基准随分红重算,增量续接会混杂基准 —— 已强制全量重取。")
+    effective_incremental = incremental and not force_full
+    replace_old = not effective_incremental  # 全量:先删旧 (code, adjust) 行再插入
+    date_ranges = storage.latest_dates(adjust) if effective_incremental else {}
     src = get_source(source_name)
     buf: list[pd.DataFrame] = []
     rows_in_buf = 0
-    stats = {"ok": 0, "empty": 0, "fail": 0, "rows": 0}
-    today = pd.Timestamp.today().strftime("%Y%m%d")
+    stats = {"ok": 0, "empty": 0, "fail": 0, "skipped": 0, "rows": 0}
+    today = pd.Timestamp.now(tz="Asia/Shanghai").strftime("%Y%m%d")
+
+    if effective_incremental:
+        n_backfill = sum(
+            1 for code in codes
+            if code in date_ranges and start < pd.Timestamp(date_ranges[code][0]).strftime("%Y%m%d")
+        )
+        if n_backfill:
+            log.warning(
+                "增量模式下 %d 只股票的库内最早日期晚于 --start=%s,早期缺口不会回补;"
+                "如需回补请加 --full 全量重取。", n_backfill, start,
+            )
+
+    def _flush() -> None:
+        """单批入库失败只记错误,不中断整个 run。"""
+        nonlocal buf, rows_in_buf
+        if not buf:
+            return
+        batch = pd.concat(buf, ignore_index=True)
+        buf, rows_in_buf = [], 0
+        try:
+            stats["rows"] += storage.upsert_bars(batch, replace=replace_old)
+        except Exception as exc:  # noqa: BLE001
+            stats["fail"] += 1
+            log.error("批量入库失败(跳过该批 %d 行): %s", len(batch), exc)
+
     try:
         for code in _progress(codes):
             s = start
-            if incremental:
-                last = storage.latest_date(code, adjust)
-                if last is not None:
-                    s = (pd.Timestamp(last) + pd.Timedelta(days=1)).strftime("%Y%m%d")
-                    if s > today:  # 已是最新
-                        stats["ok"] += 1
+            if effective_incremental:
+                rng = date_ranges.get(code)
+                if rng is not None:
+                    last = pd.Timestamp(rng[1]).strftime("%Y%m%d")
+                    if last >= today:  # 已是最新
+                        stats["skipped"] += 1
                         continue
+                    # 从最后一天(含)重取:覆盖盘中抓到的残缺 K 线
+                    s = last
             try:
                 df = clean.standardize_bars(src.get_daily_bars(code, start=s, adjust=adjust))
                 if df.empty:
@@ -212,12 +259,11 @@ def sync_daily(
                 stats["fail"] += 1
                 log.warning("取 %s 失败: %s", code, exc)
             if rows_in_buf >= flush_rows:
-                stats["rows"] += storage.upsert_bars(pd.concat(buf, ignore_index=True))
-                buf, rows_in_buf = [], 0
-        if buf:
-            stats["rows"] += storage.upsert_bars(pd.concat(buf, ignore_index=True))
+                _flush()
+        _flush()
     finally:
         src.close()
-    log.info("日线[%s/%s]完成:成功 %d 空 %d 失败 %d,入库 %d 行",
-             source_name, adjust, stats["ok"], stats["empty"], stats["fail"], stats["rows"])
+    log.info("日线[%s/%s]完成:成功 %d 空 %d 失败 %d 跳过 %d,提交 %d 行(含覆盖已有行)",
+             source_name, adjust, stats["ok"], stats["empty"], stats["fail"],
+             stats["skipped"], stats["rows"])
     return stats

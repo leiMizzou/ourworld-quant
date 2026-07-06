@@ -15,12 +15,6 @@ from src.app import services
 from src.app import server
 from src.app.server import main
 
-# The strict-readiness happy path is not hermetic: the disk check and the DuckDB quant
-# check default to the repo's local `data/` dir (which exists on the maintainer's host
-# but not on a fresh CI checkout). Run it only where that local data layout is present.
-_LOCAL_DATA_DIR = Path(__file__).resolve().parents[1] / "data"
-
-
 class DoctorTest(unittest.TestCase):
     def test_doctor_reports_core_checks(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1036,13 +1030,20 @@ class DoctorTest(unittest.TestCase):
 
         self.assertEqual(status, 1)
 
-    @unittest.skipUnless(_LOCAL_DATA_DIR.is_dir(), "needs local data/ dir (disk + market.duckdb checks)")
     def test_strict_doctor_cli_passes_when_formal_readiness_is_clean(self):
+        # Hermetic: every machine-dependent doctor input is injected below —
+        # OWQ_DB_PATH points at a temp DuckDB file and the disk check follows the
+        # temp app DB path — so this passes on any host or CI checkout.
         with tempfile.TemporaryDirectory() as tmp:
             app_path = Path(tmp) / "app.sqlite"
             pred_path = Path(tmp) / "predictions.csv"
             backup_dir = Path(tmp) / "backups"
             backup_dir.mkdir()
+            # Hermetic quant_duckdb check: doctor probes OWQ_DB_PATH (default
+            # data/market.duckdb relative to the cwd) for existence only. Point it
+            # at a temp file so the strict gate does not depend on machine state.
+            duckdb_path = Path(tmp) / "market.duckdb"
+            duckdb_path.touch()
             con = db.bootstrap(app_path)
             try:
                 con.execute("DELETE FROM market_prices")
@@ -1095,6 +1096,10 @@ class DoctorTest(unittest.TestCase):
                     "OWQ_SMTP_HOST": "smtp.example.com",
                     "OWQ_PREDICTIONS_CSV": str(pred_path),
                     "OWQ_APP_BACKUP_DIR": str(backup_dir),
+                    "OWQ_DB_PATH": str(duckdb_path),
+                    # 公网经可信反代部署的推荐配置;不设会触发 trust_proxy_headers
+                    # 的 optional WARN,strict 门槛下导致退出码 1。
+                    "OWQ_TRUST_PROXY_HEADERS": "1",
                 },
                 clear=False,
             ):

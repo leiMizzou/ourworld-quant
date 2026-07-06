@@ -7,8 +7,21 @@ import pandas as pd
 
 from src.factors.evaluate import forward_returns
 from src.metrics_glossary import GLOSSARY_FIELDS, METRIC_GLOSSARY
-from src.research.multifactor import CLI_GLOSSARY_KEYS, to_target_weights
+from src.research.multifactor import CLI_GLOSSARY_KEYS, composite_score, to_target_weights
 from src.research.real_data_report import REPORT_GLOSSARY_KEYS, fit_regression, survivorship_comparison
+
+
+def _mean_reverting_panels(n_blocks: int = 12, block: int = 5):
+    """价格按块交替涨跌:动量的全样本 IC 恒为负、反转恒为正(见 test_walkforward 同名说明)。"""
+    dates = pd.bdate_range("2024-01-01", periods=n_blocks * block)
+    codes = ["000001.SZ", "600000.SH", "300001.SZ", "000002.SZ", "600001.SH", "300002.SZ"]
+    close, amount = {}, {}
+    for j, c in enumerate(codes):
+        base, amp = 10.0 * (j + 1), 0.02 * (j + 1)
+        close[c] = [base * (1 + amp if (i // block) % 2 == 0 else 1 - amp) for i in range(len(dates))]
+        amount[c] = [1e7] * len(dates)
+    panels = {"close": pd.DataFrame(close, index=dates), "amount": pd.DataFrame(amount, index=dates)}
+    return panels, dates
 
 
 class ResearchPipelineTest(unittest.TestCase):
@@ -39,6 +52,45 @@ class ResearchPipelineTest(unittest.TestCase):
         self.assertAlmostEqual(weights.loc[date, "000001.SZ"], 0.5)
         self.assertAlmostEqual(weights.loc[date, "300001.SZ"], 0.5)
 
+
+    def test_ic_weight_zeroes_out_negative_ic_factor(self):
+        # 故意反向的因子:均值回复面板里动量全样本 IC 为负。旧实现 w=|IC| 会给它大权重
+        # (方向照旧拿错);修复后负 IC 置零 → momentum 权重 0、reversal 权重 1。
+        panels, dates = _mean_reverting_panels()
+        rebal = list(dates[::5])
+        specs = [("momentum", 5, +1), ("reversal", 5, +1)]
+        _, weights, ic_log = composite_score(panels, specs, ic_weight=True, rebal=rebal)
+        self.assertLess(ic_log["momentum"], 0)
+        self.assertGreater(ic_log["reversal"], 0)
+        self.assertEqual(weights["momentum"], 0.0)
+        self.assertEqual(weights["reversal"], 1.0)
+
+    def test_ic_weight_all_negative_falls_back_to_equal_weight(self):
+        # 两个 spec 方向调整后都是"动量"(reversal×-1 = momentum),IC 全为负 → 回退等权,
+        # 而不是权重全 0(那会让合成分恒为 0)。
+        panels, dates = _mean_reverting_panels()
+        rebal = list(dates[::5])
+        specs = [("momentum", 5, +1), ("reversal", 5, -1)]
+        _, weights, ic_log = composite_score(panels, specs, ic_weight=True, rebal=rebal)
+        self.assertTrue(all(v < 0 for v in ic_log.values()))
+        self.assertEqual(weights, {"momentum": 0.5, "reversal": 0.5})
+
+    def test_regression_target_is_cross_sectionally_demeaned(self):
+        # 每天叠加一个巨大的市场整体涨跌:池化 OLS 若直接回归原始收益,R² 会被市场方差
+        # 吞掉;去截面均值后市场项消失,y 与因子严格线性 → 系数=2、OOS R²≈1。
+        dates = pd.to_datetime([f"2026-01-{d:02d}" for d in range(1, 11)])
+        feats = [-2.0, -1.0, 0.0, 1.0, 2.0]
+        rows = []
+        for di, d in enumerate(dates):
+            market = 0.5 if di % 2 == 0 else -0.5   # 市场项远大于因子贡献
+            for j, f in enumerate(feats):
+                rows.append({"date": d, "code": f"C{j}", "f": f, "target_return": market + 2.0 * f})
+        model = fit_regression(pd.DataFrame(rows), ["f"])
+        self.assertEqual(model["target_basis"], "cross_sectional_demeaned")
+        self.assertAlmostEqual(model["coefs"]["f"], 2.0, places=6)
+        self.assertAlmostEqual(model["coefs"]["intercept"], 0.0, places=6)
+        self.assertAlmostEqual(model["oos_r2"], 1.0, places=6)
+        self.assertGreaterEqual(model["oos_direction_acc"], 0.8)  # f=0 的样本 y=0,方向记分取决于浮点符号
 
     def test_regression_coefs_are_train_only_not_full_sample(self):
         # Guard the train/test boundary: latest_predictions is fed fit_regression()'s coefs,

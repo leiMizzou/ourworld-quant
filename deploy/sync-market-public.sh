@@ -35,6 +35,9 @@ SYNC_REPORT_DATA="${OWQ_SYNC_REPORT_DATA:-0}"
 SYNC_PRUNE_AUDIT="${OWQ_SYNC_PRUNE_AUDIT:-1}"
 SYNC_PRUNE_EMAIL_LOGIN="${OWQ_SYNC_PRUNE_EMAIL_LOGIN:-1}"
 STRICT_READY="${OWQ_SYNC_STRICT_READY:-0}"
+ALERT_WEBHOOK_URL="${OWQ_ALERT_WEBHOOK_URL:-}"
+ALERT_ON_SUCCESS="${OWQ_ALERT_ON_SUCCESS:-0}"
+ALERT_TIMEOUT="${OWQ_ALERT_TIMEOUT:-10}"
 
 mkdir -p data data/backups data/logs
 SECRET_FILE="${OWQ_SECRET_FILE:-data/app.secret}"
@@ -69,16 +72,50 @@ record_sync_status() {
     --market-sync-message "deploy/sync-market-public.sh" >/dev/null 2>&1
 }
 
+notify_alert() {
+  # 尽力而为的运维告警。仅在配置了 OWQ_ALERT_WEBHOOK_URL 时发送,永远不会让告警本身
+  # 影响同步结果(短超时 + 末尾 || true)。载荷只含同步状态/退出码/主机名/时间戳,
+  # 绝不包含任何密钥、环境变量或数据内容。默认只在失败时触发;OWQ_ALERT_ON_SUCCESS=1
+  # 时成功也发。
+  local alert_state="$1"
+  local alert_exit="${2:-0}"
+  if [[ -z "$ALERT_WEBHOOK_URL" ]]; then
+    return 0
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    return 0
+  fi
+  local host_name ts payload
+  host_name="$(hostname 2>/dev/null || echo unknown)"
+  ts="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo '')"
+  # 用 json.dumps 生成载荷,主机名等字段含引号/特殊字符也不会拼出非法 JSON。
+  payload="$("$PYTHON" -c 'import json, sys; print(json.dumps({"service": "owq-market-sync", "state": sys.argv[1], "exit_code": int(sys.argv[2]), "host": sys.argv[3], "at": sys.argv[4]}))' "$alert_state" "$alert_exit" "$host_name" "$ts" 2>/dev/null)" || return 0
+  # webhook URL 常含鉴权 token,不能出现在 curl argv(对 ps 可见);改经 stdin 的
+  # --config 传入。curl 配置的双引号字符串里反斜杠/双引号需转义,交给 python 处理。
+  OWQ_ALERT_URL_STDIN="$ALERT_WEBHOOK_URL" "$PYTHON" -c 'import os; u = os.environ["OWQ_ALERT_URL_STDIN"]; print("url = \"" + u.replace("\\", "\\\\").replace("\"", "\\\"") + "\"")' 2>/dev/null \
+    | curl -fsS --config - --max-time "$ALERT_TIMEOUT" -H 'Content-Type: application/json' \
+        -X POST -d "$payload" >/dev/null 2>&1 || true
+}
+
 SYNC_SUCCESS_RECORDED=0
 
 on_exit() {
   local exit_code="$?"
+  # 轮转体积过大的运维日志。放在 EXIT trap 里保证同步失败时也会轮转,
+  # 尽力而为,轮转失败绝不改变同步退出码。
+  if [[ -x deploy/rotate-logs.sh ]]; then
+    deploy/rotate-logs.sh || true
+  fi
   if [[ "$exit_code" == "0" ]]; then
     if [[ "$SYNC_SUCCESS_RECORDED" != "1" ]]; then
       record_sync_status succeeded "$exit_code" || true
     fi
+    if [[ "$ALERT_ON_SUCCESS" == "1" ]]; then
+      notify_alert succeeded "$exit_code"
+    fi
   else
     record_sync_status failed "$exit_code" || true
+    notify_alert failed "$exit_code"
   fi
 }
 

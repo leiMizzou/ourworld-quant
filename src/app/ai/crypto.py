@@ -7,6 +7,10 @@ version, so a row copied to another user fails to decrypt (defends against
 row swapping). The plaintext key is decrypted only at call time and never
 logged, exported, or shown to the client (only a masked hint is stored).
 
+注意:数据密钥直接由 OWQ_SECRET 派生 —— 轮换 OWQ_SECRET 会使所有已存密文
+解密失败(AES-GCM 校验 InvalidTag)。调用方(service.resolve_key)会把这种
+失败转换成可读错误,提示用户重新保存 API key,而不是抛 500。
+
 Requires the `cryptography` package (declared in pyproject extras).
 """
 from __future__ import annotations

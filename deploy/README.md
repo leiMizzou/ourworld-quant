@@ -7,7 +7,8 @@ Registration uses email verification plus password login. `/register` first reco
 ## Public beta command
 
 ```bash
-screen -dmS ourworld-quant-app zsh -lc 'cd /Volumes/EXTDISK/QUANT/QUANT/ourworld-quant && OWQ_EMAIL_DEV_AUTH=1 OWQ_EMAIL_DEV_AUTH_SHOW_LINKS=0 OWQ_ADMIN_USER_IDS=<real-admin-user-id> deploy/run-public-app.sh'
+REPO_ROOT=/path/to/ourworld-quant   # e.g. the directory containing this checkout
+screen -dmS ourworld-quant-app zsh -lc "cd $REPO_ROOT && OWQ_EMAIL_DEV_AUTH=1 OWQ_EMAIL_DEV_AUTH_SHOW_LINKS=0 OWQ_ADMIN_USER_IDS=<real-admin-user-id> deploy/run-public-app.sh"
 ```
 
 `OWQ_EMAIL_DEV_AUTH=1` is only for a short public beta before transactional email is ready. The committed example keeps it disabled; formal production should configure either Cloudflare Email Service over REST:
@@ -57,10 +58,23 @@ The CLI test records `cli.email_test` or `cli.email_test_failed` in the audit lo
 
 For a durable Mac deployment, run the app under launchd instead of a detached `screen` session.
 
+> **重要:launchd 运行的是脚本副本,改 `deploy/*.sh` 后必须重装。**
+> `deploy/install-launchd.sh` 会把 `run-public-app.sh` / `sync-market-public.sh` 复制到
+> `~/Library/Application Support/OurWorldsQuant` 之后由 launchd 运行(复制部署提供隔离,
+> 避免工作区改动直接影响线上进程)。因此修改任何 `deploy/*.sh`(包括 webhook 告警、
+> 日志轮转等逻辑)或 `deploy/public.env` 后,**必须重新执行 `deploy/install-launchd.sh`
+> 才会生效**;只改仓库里的文件不重装,线上行为不会变化。
+
+The LaunchAgent templates in `deploy/launchd/*.plist` use the `__OWQ_ROOT__` placeholder for all
+repository paths; `deploy/install-launchd.sh` rewrites them (via PlistBuddy plus a placeholder
+substitution) to the actual checkout path, log directory, and private env/secret copies at install
+time. Never load the template plists directly with `launchctl`.
+
 One-time setup:
 
 ```bash
-cd /Volumes/EXTDISK/QUANT/QUANT/ourworld-quant
+REPO_ROOT=/path/to/ourworld-quant
+cd "$REPO_ROOT"
 mkdir -p data/logs
 cp deploy/public.env.example deploy/public.env
 chmod 600 deploy/public.env
@@ -158,6 +172,30 @@ Admin UI:
 2. Open `/admin`.
 3. Click `立即备份应用数据库`.
 
+### 数据备份策略(明确决策)
+
+- **`data/app.sqlite`(应用库:用户/账户/交易/论坛/审计)是唯一需要备份的数据**,按上文的
+  `--backup-app-db` / `/readyz` 备份新鲜度门槛执行。
+- **`data/market.duckdb` 与 `data/parquet/` 不纳入备份。** 它们是可重建的行情缓存:全部内容
+  都能从数据源(tushare/akshare/baostock)重新拉取,备份它们只会消耗磁盘并拖慢备份窗口。
+- 全量重建命令(代表性 500 只、2018 年至今,tushare 免费额度约 1.3s/请求,预估 **1~3 小时**,
+  受数据源限速影响;akshare 无 token 但更慢且欠稳定):
+
+```bash
+REPO_ROOT=/path/to/ourworld-quant
+cd "$REPO_ROOT"
+.venv/bin/python -m src.data.cli init
+.venv/bin/python -m src.data.cli stocks --source tushare
+.venv/bin/python -m src.data.cli daily --source tushare --adjust none \
+  --start 20180101 --status L --universe-mode representative --limit 500
+# 或直接用生产同步脚本一次完成(含 app 行情/报告刷新):
+OWQ_SYNC_DATA_FIRST=1 deploy/sync-market-public.sh
+```
+
+- 若磁盘故障:先恢复 `app.sqlite` 备份,再按上面命令重建行情层即可,不存在不可恢复数据。
+
+### 应用库备份位置与保留
+
 Backups are written to `OWQ_APP_BACKUP_DIR` or `data/backups/`. Automatically named `app-*.sqlite` backups keep the newest 30 files by default; tune this with `OWQ_APP_BACKUP_KEEP`. `/readyz` verifies that the latest automatic backup is no older than `OWQ_APP_BACKUP_MAX_AGE_HOURS` and passes `PRAGMA quick_check`; the default threshold is 48 hours. `--verify-app-backup` opens a backup read-only and validates quick_check, core tables, foreign keys, and row-count visibility without touching the live DB. `--restore-app-backup BACKUP DEST` restores to a target SQLite file and refuses to overwrite unless `--restore-overwrite` is set; run it into a drill path first, then stop the app before replacing a live DB. Backups written to an explicit path are never pruned automatically.
 
 ## Market sync job
@@ -165,7 +203,8 @@ Backups are written to `OWQ_APP_BACKUP_DIR` or `data/backups/`. Automatically na
 Run the production market sync script manually after a data refresh, or from cron/launchd after the A-share close:
 
 ```bash
-cd /Volumes/EXTDISK/QUANT/QUANT/ourworld-quant
+REPO_ROOT=/path/to/ourworld-quant
+cd "$REPO_ROOT"
 OWQ_MARKET_SOURCE=tushare \
 OWQ_MARKET_LIMIT=500 \
 OWQ_MARKET_MIN_REAL_CODES=300 \
@@ -187,6 +226,32 @@ The script:
 6. Runs SQLite maintenance to optimize planner statistics and truncate the WAL file after write-heavy refreshes.
 7. Runs `--doctor` as a diagnostic by default without marking an otherwise successful market sync failed; set `OWQ_SYNC_STRICT_READY=1` after real email sending is configured to run the formal release gate and fail the job on readiness warnings.
 
+### 同步失败告警(OWQ_ALERT_WEBHOOK_URL)
+
+`deploy/sync-market-public.sh` 支持尽力而为的 webhook 告警,默认关闭:
+
+- `OWQ_ALERT_WEBHOOK_URL`:配置后,同步**失败**时向该 URL POST 一条 JSON
+  (`service/state/exit_code/host/at` 五个字段,绝不包含密钥或数据内容)。
+  URL 经 stdin 传给 `curl --config`,不会出现在进程参数里被 `ps` 看到。
+- `OWQ_ALERT_ON_SUCCESS=1`:成功时也发送(默认只报失败)。
+- `OWQ_ALERT_TIMEOUT`:告警请求超时秒数(默认 10)。告警失败不影响同步退出码。
+
+未配置时 `deploy/check-public.sh` 会给出 WARN 提示。公网部署建议在
+`deploy/public.env` 中配置一个 Slack/飞书/企业微信等入站 webhook。
+
+### 日志轮转(deploy/rotate-logs.sh)
+
+`deploy/rotate-logs.sh` 对 `OWQ_LOG_DIR`(默认 `data/logs`)下超过
+`OWQ_LOG_MAX_BYTES` 的日志做 copy-truncate 轮转并 gzip 归档,保留最近
+`OWQ_LOG_KEEP` 份。两个调用点,均为尽力而为(`|| true`):
+
+- `sync-market-public.sh` 的 EXIT trap:每次同步(无论成败)结束时轮转;
+- `run-public-app.sh` 启动时:常驻 app 在 launchd `KeepAlive` 下每次重启轮转一次,
+  即使未安装 market-sync 定时任务,app 日志也不会无限增长。
+
+提醒:这两个脚本由 launchd 运行的是 Application Support 里的副本,改动后需
+重新执行 `deploy/install-launchd.sh`(见上文)。
+
 When `OWQ_MARKET_SOURCE=tushare`, the script defaults `OWQ_SLEEP` to `1.3` seconds if you do not set it, keeping the free-account request rate below the common 50 calls/minute limit. Use the same admin and email environment as the running public service. During a temporary public beta, keep `OWQ_EMAIL_DEV_AUTH=1` only if needed and leave `OWQ_EMAIL_DEV_AUTH_SHOW_LINKS=0`; formal production should replace the test login flag with real email sending variables.
 
 Recommended launchd schedule after setup:
@@ -195,7 +260,8 @@ Recommended launchd schedule after setup:
 <key>ProgramArguments</key>
 <array>
   <string>/bin/zsh</string>
-  <string>/Volumes/EXTDISK/QUANT/QUANT/ourworld-quant/deploy/sync-market-public.sh</string>
+  <string>$REPO_ROOT/deploy/sync-market-public.sh</string><!-- replace with your absolute checkout path -->
+
 </array>
 <key>StartCalendarInterval</key>
 <dict>

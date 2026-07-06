@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sqlite3
 import sys
@@ -68,6 +69,39 @@ def _env_int(name: str, default: int, minimum: int = 1) -> int:
         return max(minimum, int(raw))
     except ValueError:
         return default
+
+
+def _norm_ppf(p: float) -> float:
+    """标准正态分位函数(Acklam 有理近似,|误差|<1.2e-9,免 scipy)。"""
+    a = (-3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02,
+         1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00)
+    b = (-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02,
+         6.680131188771972e+01, -1.328068155288572e+01)
+    c = (-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00,
+         -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00)
+    d = (7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00,
+         3.754408661907416e+00)
+    plow, phigh = 0.02425, 1 - 0.02425
+    if not 0.0 < p < 1.0:
+        return float("nan")
+    if p < plow:
+        q = math.sqrt(-2 * math.log(p))
+        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / \
+               ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1)
+    if p > phigh:
+        q = math.sqrt(-2 * math.log(1 - p))
+        return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / \
+               ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1)
+    q = p - 0.5
+    r = q * q
+    return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / \
+           (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1)
+
+
+def bonferroni_threshold(n_tests: int, alpha: float = 0.05) -> float:
+    """多重检验的 Bonferroni |t| 阈值:双侧 alpha/n_tests(正态近似)。N=5 时约 2.58。"""
+    n = max(1, int(n_tests))
+    return float(_norm_ppf(1.0 - alpha / (2.0 * n)))
 
 
 def _fmt_pct(x) -> str:
@@ -201,8 +235,16 @@ def regression_frame(features: dict[str, pd.DataFrame], close: pd.DataFrame, reb
 
 
 def fit_regression(frame: pd.DataFrame, feature_names: list[str]) -> dict:
+    """池化 OLS,目标为【按日截面去均值后】的收益(超额截面收益)。
+
+    直接回归原始收益时,池化 R² 会被"每天的市场整体涨跌"(时间序列方差)主导,夸大或
+    掩盖截面选股能力;去掉每日截面均值后,R²/方向准确率衡量的才是截面区分度。
+    oos_direction_acc 与目标同口径:预测的是"跑赢当日截面均值"的方向。
+    """
     if frame.empty or len(frame["date"].unique()) < 4:
         return {"error": "回归样本不足"}
+    frame = frame.copy()
+    frame["target_return"] = frame["target_return"] - frame.groupby("date")["target_return"].transform("mean")
     dates = sorted(pd.to_datetime(frame["date"].unique()))
     split = max(1, int(len(dates) * 0.7))
     if split >= len(dates):
@@ -238,6 +280,7 @@ def fit_regression(frame: pd.DataFrame, feature_names: list[str]) -> dict:
     coefs = {"intercept": float(beta[0])}
     coefs.update({name: float(value) for name, value in zip(feature_names, beta[1:])})
     return {
+        "target_basis": "cross_sectional_demeaned",   # 目标 = 收益 − 当日截面均值
         "coefs": coefs,
         "train_rows": int(len(train)),
         "test_rows": int(len(test)),
@@ -308,20 +351,27 @@ def filter_predictions_for_app_market(pred: pd.DataFrame, eligible_codes: set[st
 
 
 def factor_reports(features: dict[str, pd.DataFrame], close: pd.DataFrame, rebal: list[pd.Timestamp]) -> list[dict]:
+    """逐因子 IC 报告。多重检验:同时检验 N=len(features) 个因子,单个 |t|>2 不再是 5%
+    显著;每行附 Bonferroni 调整后的阈值(双侧 5%/N)与是否通过。"""
+    thr = bonferroni_threshold(len(features))
     reports = []
     for name, panel in features.items():
         result = evaluate_factor(close, panel, rebal)
         ic = result["report"].get("ic", {})
+        t_stat = ic.get("t_stat")
         reports.append(
             {
                 "factor": name,
                 "ic_mean": ic.get("ic_mean"),
                 "icir": ic.get("icir"),
-                "t_stat": ic.get("t_stat"),
+                "t_stat": t_stat,
                 "ic_pos_rate": ic.get("ic_pos_rate"),
                 "n_periods": ic.get("n_periods", 0),
                 "long_short_ann": result["report"].get("long_short_ann"),
                 "monotonicity": result["report"].get("monotonicity"),
+                "n_tests": len(features),
+                "bonferroni_threshold": round(thr, 2),
+                "bonferroni_significant": bool(t_stat is not None and abs(float(t_stat)) > thr),
             }
         )
     return reports
@@ -362,6 +412,8 @@ def backtest_report(panels: dict[str, pd.DataFrame], long_panel: pd.DataFrame, t
         "metrics": res["metrics"],
         "survivorship": res.get("survivorship", {}),
         "benchmark": equal_weight_benchmark(close, rebal[0]),
+        # DEFAULT_SPECS 是在与本回测重叠的全窗证据上挑选的因子池——如实标注。
+        "in_sample_note": "回测窗口与因子选择窗口重叠(DEFAULT_SPECS 为全窗选定),绝对绩效属样本内展示,不能当作可复现的样本外结论。",
     }
 
 
@@ -410,9 +462,14 @@ def survivorship_comparison(panels, long_panel, top_n: int = 10, freq: str = "M"
 
 
 def build_preview_payload(panels, long_panel, top_n: int = 10, freq: str = "M", max_points: int = 60) -> dict:
-    """Precompute the public /preview artifact: a real, honestly-labeled backtest equity curve
-    plus the survivorship comparison (the teaching hook). Saved to reports/preview.json so the
-    page renders fast and fully server-side — no per-request backtest, no JS dependency."""
+    """Precompute the public /preview artifact: a real backtest equity curve plus the
+    survivorship comparison (the teaching hook). Saved to reports/preview.json so the
+    page renders fast and fully server-side — no per-request backtest, no JS dependency.
+
+    口径注意:preview 用的是【不复权(none)】票池(退市股通常只有不复权行情)。不复权
+    净值不含分红、除权日有价格跳空,绝对指标(收益/夏普/回撤)仅供演示,不是可复现的
+    研究结论;幸存者偏差对比是两腿同口径相减,不受此影响。payload 中的 price_basis/notes
+    字段就是给页面渲染这份免责说明用的。"""
     comparison = survivorship_comparison(panels, long_panel, top_n=top_n, freq=freq)
     close = panels["close"]
     rebal = rebalance_dates(close.index, freq)
@@ -437,6 +494,11 @@ def build_preview_payload(panels, long_panel, top_n: int = 10, freq: str = "M", 
         "freq": freq,
         "top_n": top_n,
         "n_codes": int(close.shape[1]),
+        "price_basis": "none",   # 不复权价
+        "notes": [
+            "preview 采用不复权(none)价:净值不含分红,除权日有价格跳空,绝对指标(收益/夏普/回撤)仅供演示。",
+            "幸存者偏差对比的两腿(含退市 vs 仅存活)使用同一不复权口径,差值不受价格口径影响。",
+        ],
         "metrics": {k: metrics.get(k) for k in ("total_return", "cagr", "sharpe", "max_drawdown")},
         "equity_points": equity_points,
         "survivorship": comparison,
@@ -474,12 +536,15 @@ def write_report(
     path.parent.mkdir(parents=True, exist_ok=True)
     source_rows = source_df.astype(str).to_dict("records") if not source_df.empty else []
     app_rows = app_df.astype(str).to_dict("records") if not app_df.empty else []
+    n_tests = len(factors) or 1
+    bonf_thr = factors[0].get("bonferroni_threshold") if factors else bonferroni_threshold(n_tests)
     factor_rows = [
         {
             "factor": r["factor"],
             "IC": _fmt_num(r.get("ic_mean")),
             "ICIR": _fmt_num(r.get("icir"), 3),
             "t": _fmt_num(r.get("t_stat"), 2),
+            "Bonf": "过" if r.get("bonferroni_significant") else "未过",
             "pos_rate": _fmt_pct(r.get("ic_pos_rate")),
             "LS_ann": _fmt_pct(r.get("long_short_ann")),
             "n": r.get("n_periods", 0),
@@ -518,7 +583,11 @@ def write_report(
         _markdown_table(probes, ["source", "status", "rows", "date_min", "date_max", "detail"]),
         "## Factor IC",
         "",
-        _markdown_table(factor_rows, ["factor", "IC", "ICIR", "t", "pos_rate", "LS_ann", "n"]),
+        _markdown_table(factor_rows, ["factor", "IC", "ICIR", "t", "Bonf", "pos_rate", "LS_ann", "n"]),
+        f"> 多重检验说明:上表同时检验 N={n_tests} 个因子,逐个看 |t|>2 会高估显著性。"
+        f"Bonferroni 调整后,5% 显著要求 |t|>约 {_fmt_num(bonf_thr, 2)}(双侧 5%/N);"
+        "`Bonf` 列标注是否过该阈值。未做更复杂的 FDR 控制。",
+        "",
         "## Cross-Sectional Regression",
         "",
     ]
@@ -533,6 +602,7 @@ def write_report(
             f"- OOS RankIC mean: `{_fmt_num(model['oos_rank_ic_mean'])}`",
             f"- Direction accuracy: `{_fmt_pct(model['oos_direction_acc'])}`",
             f"- Coefficients: `{ {k: round(v, 6) for k, v in model['coefs'].items()} }`",
+            "- 口径:目标为按日截面去均值后的收益(超额截面收益);R²/方向准确率衡量的是截面区分度,不含市场整体涨跌。",
         ]
     lines += [
         "",
@@ -558,6 +628,8 @@ def write_report(
             f"- 退市强制平仓: {surv.get('delisted_positions_closed', 0)} 笔"
             + (f"({surv['note']})" if surv.get("note") else ""),
         ]
+        if bt.get("in_sample_note"):
+            lines.append(f"- ⚠️ {bt['in_sample_note']}")
         bench = bt.get("benchmark") or {}
         if bench:
             lines += [

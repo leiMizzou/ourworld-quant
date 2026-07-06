@@ -54,6 +54,11 @@ SECRET = os.getenv("OWQ_SECRET", DEFAULT_SECRET)
 TRUE_VALUES = {"1", "true", "yes", "on"}
 FALSE_VALUES = {"0", "false", "no", "off"}
 RATE_LIMIT_BUCKETS: dict[tuple[str, str], list[float]] = {}
+# 每个限流 key 的过期时刻(最后一次命中 + 窗口),供周期性全局清理回收内存,
+# 防止一次性 IP / 用户不断产生新 key 导致 RATE_LIMIT_BUCKETS 无限增长。
+RATE_LIMIT_EXPIRES: dict[tuple[str, str], float] = {}
+RATE_LIMIT_CLEANUP_INTERVAL_SECONDS = 300.0  # 全局清扫节流:最多每 5 分钟一次
+_RATE_LIMIT_LAST_CLEANUP = 0.0
 RATE_LIMIT_LOCK = threading.Lock()
 # Serializes all state-changing (POST) request handling. Several service writes do a
 # read-modify-write (e.g. place_order reads holdings.qty then writes the new absolute
@@ -241,6 +246,29 @@ def env_flag(name: str, default: bool = False) -> bool:
     if value in FALSE_VALUES:
         return False
     return default
+
+
+def _cleanup_rate_limit_buckets(now: float) -> None:
+    """周期性回收全部过期的限流 key(调用方必须已持有 RATE_LIMIT_LOCK)。
+
+    带节流:每 RATE_LIMIT_CLEANUP_INTERVAL_SECONDS 最多全扫一遍,避免每请求
+    遍历整个字典。只清理有过期记录的 key;测试直接塞进 RATE_LIMIT_BUCKETS 的
+    条目(无过期记录)不受影响。"""
+    global _RATE_LIMIT_LAST_CLEANUP
+    if now - _RATE_LIMIT_LAST_CLEANUP < RATE_LIMIT_CLEANUP_INTERVAL_SECONDS:
+        return
+    _RATE_LIMIT_LAST_CLEANUP = now
+    for key, expires_at in list(RATE_LIMIT_EXPIRES.items()):
+        if expires_at < now:
+            RATE_LIMIT_EXPIRES.pop(key, None)
+            RATE_LIMIT_BUCKETS.pop(key, None)
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    """绑定地址是否仅本机可达。与 AppHandler.is_local_request 的主机集合保持一致:
+    非 loopback 绑定(如 --host 0.0.0.0 / OWQ_HOST)会让远程客户端可达,应视为公网。"""
+    h = (host or "").strip().lower()
+    return h in {"", "localhost", "127.0.0.1", "::1"} or h.startswith("127.")
 
 
 def sanitize_diagnostic_message(value: object, limit: int = 220) -> str:
@@ -537,14 +565,8 @@ def verify_session_cookie(value: str | None) -> dict[str, int | bool] | None:
         if not hmac.compare_digest(sig, expected):
             return None
         return {"user_id": int(raw_id), "session_version": 1, "legacy": True}
-    if len(parts) == 2:
-        raw_id, sig = parts
-        if not raw_id.isdigit():
-            return None
-        expected = hmac.new(SECRET.encode(), raw_id.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(sig, expected):
-            return None
-        return {"user_id": int(raw_id), "session_version": 1, "legacy": True}
+    # legacy v1({id}:{sig})没有过期时间,一旦泄露即永久有效;签发方早已移除,
+    # 这里直接拒绝,持有旧 Cookie 的用户重新登录即可。
     return None
 
 
@@ -763,12 +785,16 @@ class AppHandler(LearningMixin, BaseHTTPRequestHandler):
             super().log_message(fmt, *args)
 
     def client_ip(self) -> str:
-        cf_ip = self.headers.get("CF-Connecting-IP", "").strip()
-        if cf_ip:
-            return cf_ip
-        forwarded = self.headers.get("X-Forwarded-For", "").split(",", 1)[0].strip()
-        if forwarded:
-            return forwarded
+        # 转发头(CF-Connecting-IP / X-Forwarded-For)客户端可随意伪造;只有在
+        # 确认部署在可信反代(如 Cloudflare)之后、显式设置 OWQ_TRUST_PROXY_HEADERS=1
+        # 时才读取,否则直接用 socket 对端地址,防止伪造头绕过 IP 限流、污染审计。
+        if env_flag("OWQ_TRUST_PROXY_HEADERS"):
+            cf_ip = self.headers.get("CF-Connecting-IP", "").strip()
+            if cf_ip:
+                return cf_ip
+            forwarded = self.headers.get("X-Forwarded-For", "").split(",", 1)[0].strip()
+            if forwarded:
+                return forwarded
         return self.client_address[0] if self.client_address else "unknown"
 
     def rate_limit(self, scope: str, max_hits: int, window_seconds: int) -> bool:
@@ -781,17 +807,22 @@ class AppHandler(LearningMixin, BaseHTTPRequestHandler):
         key = (scope, subject)
         cutoff = now - float(window_seconds)
         with RATE_LIMIT_LOCK:
+            _cleanup_rate_limit_buckets(now)
             hits = [item for item in RATE_LIMIT_BUCKETS.get(key, []) if item >= cutoff]
             if len(hits) >= int(max_hits):
                 RATE_LIMIT_BUCKETS[key] = hits
+                if hits:
+                    RATE_LIMIT_EXPIRES[key] = hits[-1] + float(window_seconds)
                 return False
             hits.append(now)
             RATE_LIMIT_BUCKETS[key] = hits
+            RATE_LIMIT_EXPIRES[key] = hits[-1] + float(window_seconds)
         return True
 
     def clear_rate_limit_subject(self, scope: str, subject: str) -> None:
         with RATE_LIMIT_LOCK:
             RATE_LIMIT_BUCKETS.pop((scope, subject), None)
+            RATE_LIMIT_EXPIRES.pop((scope, subject), None)
 
     def require_rate_limit(self, scope: str, max_hits: int, window_seconds: int) -> bool:
         if self.rate_limit(scope, max_hits=max_hits, window_seconds=window_seconds):
@@ -1401,12 +1432,15 @@ class AppHandler(LearningMixin, BaseHTTPRequestHandler):
         public = os.getenv("OWQ_PUBLIC_BASE_URL", "").strip().lower()
         if public.startswith("https://"):
             return "https"
-        forwarded = self.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip().lower()
-        if forwarded in {"http", "https"}:
-            return forwarded
-        cf_visitor = self.headers.get("CF-Visitor", "").lower()
-        if '"scheme":"https"' in cf_visitor or '"scheme": "https"' in cf_visitor:
-            return "https"
+        # 与 client_ip 同一开关:X-Forwarded-Proto / CF-Visitor 可被客户端伪造,
+        # 仅在 OWQ_TRUST_PROXY_HEADERS=1(可信反代之后)时才信任。
+        if env_flag("OWQ_TRUST_PROXY_HEADERS"):
+            forwarded = self.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip().lower()
+            if forwarded in {"http", "https"}:
+                return forwarded
+            cf_visitor = self.headers.get("CF-Visitor", "").lower()
+            if '"scheme":"https"' in cf_visitor or '"scheme": "https"' in cf_visitor:
+                return "https"
         return "https" if self.is_public_request() else "http"
 
     def is_local_request(self) -> bool:
@@ -4334,6 +4368,11 @@ class AppHandler(LearningMixin, BaseHTTPRequestHandler):
             f'<div class="card"><p>{metric_label("sharpe", "夏普比率")}</p><div class="metric">{numf(m.get("sharpe"), 3)}</div></div>'
             f'<div class="card"><p>{metric_label("max_drawdown", "最大回撤")}</p><div class="metric bad">{pctf(m.get("max_drawdown"))}</div></div>'
         )
+        notes = data.get("notes") or []
+        notes_html = ""
+        if notes:
+            items = "".join(f"<li>{escape(str(n))}</li>" for n in notes)
+            notes_html = f'<details class="muted"><summary>数据口径与已知局限</summary><ul>{items}</ul></details>'
         surv_html = ""
         delta = sv.get("delta_survivors_minus_full") if not sv.get("error") else None
         if delta:
@@ -4364,6 +4403,7 @@ class AppHandler(LearningMixin, BaseHTTPRequestHandler):
   <div class="cards">{cards}</div>
   {svg}
   <p class="muted">阴影=区间最大回撤,虚线=初始本金。曲线向下也照样展示——因为这才是真实的。</p>
+  {notes_html}
 </section>
 {surv_html}
 {self._preview_ctas()}
@@ -7055,6 +7095,30 @@ def main(argv: list[str] | None = None) -> int:
         print(f"测试邮件已通过 {provider} 发送到 {email}")
         con.close()
         return 0
+    # Production hard-stop: refuse to bind and serve public traffic with a missing,
+    # default, or too-short OWQ_SECRET. A running server signs session + CSRF cookies
+    # with this key, so a publicly-known secret means anyone can forge them. "Public"
+    # here mirrors is_public_request()'s full signal set: the prod env markers AND a
+    # non-loopback bind host (e.g. --host 0.0.0.0 or OWQ_HOST), since binding off
+    # loopback exposes the server to remote clients regardless of the env flags. The
+    # --doctor/--backup/... subcommands above have already returned, so operators can
+    # still diagnose and back up with a bad secret — only *serving* is refused. Shares
+    # doctor.secret_is_safe with the /readyz app_secret gate so the two never disagree.
+    refresh_runtime_secret()
+    serving_public = (
+        doctor.production_mode()
+        or env_flag("OWQ_ENV_PRODUCTION")
+        or not _is_loopback_host(args.host)
+    )
+    if serving_public and not doctor.secret_is_safe(os.getenv("OWQ_SECRET", "")):
+        con.close()
+        print(
+            "拒绝启动:检测到生产/公网启动(非 loopback 绑定或生产环境标记),但未配置安全的 "
+            f"OWQ_SECRET(需非默认值且至少 {doctor.MIN_SECRET_LENGTH} 字符)。请设置 "
+            "OWQ_SECRET,或用 OWQ_SECRET_FILE 指向一个随机密钥文件后重试。",
+            file=sys.stderr,
+        )
+        return 2
     AppHandler.con = con
     # Serve with one SQLite connection per request (thread-per-request server). The
     # bootstrap connection above has already created/migrated the schema; each worker

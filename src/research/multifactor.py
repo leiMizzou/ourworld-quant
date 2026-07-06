@@ -8,7 +8,12 @@
   backtest.run_backtest   → 扣费/滑点/T+1/涨跌停 下的净值与指标
 
 注意:默认**等权合成**(无前视)。IC 加权用的是全样本 IC,**有前视**,仅作演示;
-真实使用应改为滚动 IC。
+真实使用应改为滚动 IC(见 research.walkforward)。IC 加权时负 IC(方向调整后仍为负,
+即历史上反向预测)的因子权重置零,全部为零则回退等权。
+
+风格暴露:DEFAULT_SPECS 中 amihud(非流动性)与低波动都与市值高度相关(小盘暴露)。
+数据层补充市值/行业面板后,应通过 composite_score(neutralizers=...) 在预处理前做
+截面中性化,否则组合收益里混着 size beta。当前数据层暂无市值数据,默认关闭。
 """
 from __future__ import annotations
 
@@ -22,7 +27,7 @@ from ..backtest.strategies.cross_sectional import rebalance_dates
 from ..data import storage
 from ..factors import factors as F
 from ..factors.evaluate import evaluate_factor
-from ..factors.preprocess import standardize
+from ..factors.preprocess import neutralize, standardize
 from ..metrics_glossary import glossary_markdown
 
 # Metrics the CLI explains; the drift test asserts every key exists in the glossary.
@@ -51,21 +56,36 @@ def load_panels(codes=None, start=None, adjust="hfq") -> dict:
     }
 
 
-def composite_score(panels, specs=DEFAULT_SPECS, ic_weight=False, rebal=None):
-    """把多个标准化因子按方向与权重合成为总分(date×code,越大越买)。"""
+def composite_score(panels, specs=DEFAULT_SPECS, ic_weight=False, rebal=None, neutralizers=None):
+    """把多个标准化因子按方向与权重合成为总分(date×code,越大越买)。
+
+    ic_weight=True 时用【全样本】IC(有前视,仅演示):权重取 max(方向调整后 IC, 0),
+    历史 IC 为负(= 反向预测)的因子置零而非按 |IC| 反拿大权重;全部为零回退等权。
+
+    neutralizers: 可选 {因子名: 暴露面板 或 {暴露名: 面板}}。提供时在去极值/标准化之前
+    对该因子做截面 OLS 中性化(见 preprocess.neutralize)。默认 None 不启用——数据层
+    暂无市值/行业面板;补齐后建议对 amihud/低波动启用市值中性化。
+    """
     close = panels["close"]
     comps, raw_w, ic_log = [], [], {}
     for name, window, sign in specs:
-        fac = standardize(F.compute(name, panels, window=window)) * sign
+        raw = F.compute(name, panels, window=window)
+        if neutralizers and name in neutralizers:
+            expo = neutralizers[name]
+            raw = neutralize(raw, expo if isinstance(expo, dict) else {"exposure": expo})
+        fac = standardize(raw) * sign
         comps.append(fac)
         w = 1.0
         if ic_weight and rebal is not None:
             ic = evaluate_factor(close, fac, rebal)["report"]["ic"].get("ic_mean", 0.0)
             ic_log[name] = ic
-            w = abs(ic)
+            w = max(float(ic), 0.0)   # 负 IC 置零:反向预测的因子不给权重
         raw_w.append(w)
-    s = sum(raw_w) or 1.0
-    weights = [w / s for w in raw_w]
+    s = sum(raw_w)
+    if s <= 0:
+        weights = [1.0 / len(specs)] * len(specs)   # IC 全部非正 → 回退等权
+    else:
+        weights = [w / s for w in raw_w]
     composite = sum(c * w for c, w in zip(comps, weights))
     return composite, dict(zip([x[0] for x in specs], [round(w, 3) for w in weights])), ic_log
 

@@ -47,6 +47,18 @@ def production_mode() -> bool:
     return env in {"prod", "production"} or public_base.startswith("https://")
 
 
+MIN_SECRET_LENGTH = 24
+
+
+def secret_is_safe(secret: str | None) -> bool:
+    """生产签名密钥安全的充要条件:已设置、非内置默认值、且长度足够。
+
+    server.main() 的启动闸门与本模块的 app_secret 体检共用这一判定,避免两处漂移。
+    """
+    value = (secret or "").strip()
+    return bool(value and value != DEFAULT_SECRET and len(value) >= MIN_SECRET_LENGTH)
+
+
 def parse_market_date(value: str | None) -> date | None:
     text = str(value or "").strip()
     if not text:
@@ -718,10 +730,16 @@ def check(con: sqlite3.Connection) -> list[dict[str, str]]:
     else:
         demo_participants_detail = "公开赛未发现演示/开发参赛账户"
 
+    if secret_is_safe(app_secret):
+        app_secret_detail = "OWQ_SECRET 已配置"
+    elif app_secret and app_secret != DEFAULT_SECRET and len(app_secret) < MIN_SECRET_LENGTH:
+        app_secret_detail = f"OWQ_SECRET 过短,生产环境至少需要 {MIN_SECRET_LENGTH} 字符"
+    else:
+        app_secret_detail = "生产环境必须设置非默认 OWQ_SECRET"
     add(
         "app_secret",
-        bool(app_secret and app_secret != DEFAULT_SECRET and len(app_secret) >= 24),
-        "OWQ_SECRET 已配置" if app_secret and app_secret != DEFAULT_SECRET else "生产环境必须设置非默认 OWQ_SECRET",
+        secret_is_safe(app_secret),
+        app_secret_detail,
         required=prod,
     )
     add(
@@ -735,6 +753,15 @@ def check(con: sqlite3.Connection) -> list[dict[str, str]]:
         (not prod) or public_base.startswith("https://") or env_flag("OWQ_COOKIE_SECURE"),
         "公网 HTTPS 会启用 Secure Cookie" if public_base.startswith("https://") else "生产环境需要 HTTPS 或 OWQ_COOKIE_SECURE=1",
         required=prod,
+    )
+    trust_proxy = env_flag("OWQ_TRUST_PROXY_HEADERS")
+    add(
+        "trust_proxy_headers",
+        (not prod) or trust_proxy,
+        "OWQ_TRUST_PROXY_HEADERS=1:信任 CF-Connecting-IP/X-Forwarded-For 取真实客户端 IP"
+        if trust_proxy
+        else "公网经 Cloudflare 等可信反代部署应设 OWQ_TRUST_PROXY_HEADERS=1,否则限流/审计取到的是反代 IP;直连部署保持 0(防伪造转发头)",
+        required=False,
     )
     _, body_limit_ok, body_limit_detail = request_body_limit()
     add("request_body_limit", body_limit_ok, body_limit_detail, required=False)
@@ -812,7 +839,9 @@ def check(con: sqlite3.Connection) -> list[dict[str, str]]:
     add(
         "admin_config",
         (not prod) or bool(admin_ids or admin_openids or admin_emails),
-        "已显式配置管理员" if admin_ids or admin_openids or admin_emails else "生产环境应配置 OWQ_ADMIN_USER_IDS / OWQ_ADMIN_EMAILS",
+        "已显式配置管理员"
+        if admin_ids or admin_openids or admin_emails
+        else "生产环境应配置 OWQ_ADMIN_USER_IDS / OWQ_ADMIN_EMAILS;首用户管理员回退默认关闭,仅本地开发可用 OWQ_ALLOW_FIRST_USER_ADMIN=1 显式开启",
         required=prod,
     )
     admin_access_ok, admin_access_detail = configured_admin_access_check(con, email_configured, email_dev_auth)

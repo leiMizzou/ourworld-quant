@@ -9,11 +9,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# These artifacts are macOS deploy targets: the scripts are zsh and the launchd plists
-# bake in this machine's absolute paths. They validate the maintainer's local setup, so
-# they only run where that environment exists (skipped on Linux CI, run on the Mac).
+# These artifacts are macOS deploy targets: the scripts are zsh, so syntax checks only
+# run where /bin/zsh exists (skipped on Linux CI, run on the Mac). The launchd plists
+# are machine-independent templates that use the __OWQ_ROOT__ placeholder; the installer
+# (deploy/install-launchd.sh) rewrites all paths at install time, so the plist test can
+# run anywhere via plistlib.
 HAS_BIN_ZSH = Path("/bin/zsh").exists()
 IS_MACOS = sys.platform == "darwin"
+
+# Placeholder that deploy/install-launchd.sh replaces with the real checkout path.
+OWQ_ROOT_PLACEHOLDER = "__OWQ_ROOT__"
 
 
 class DeployArtifactsTest(unittest.TestCase):
@@ -22,6 +27,7 @@ class DeployArtifactsTest(unittest.TestCase):
         for path in [
             ROOT / "deploy" / "check-public.sh",
             ROOT / "deploy" / "install-launchd.sh",
+            ROOT / "deploy" / "rotate-logs.sh",
             ROOT / "deploy" / "run-public-app.sh",
             ROOT / "deploy" / "sync-market-public.sh",
             ROOT / "deploy" / "uninstall-launchd.sh",
@@ -30,18 +36,35 @@ class DeployArtifactsTest(unittest.TestCase):
                 result = subprocess.run(["/bin/zsh", "-n", str(path)], cwd=ROOT, check=False, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
-    @unittest.skipUnless(IS_MACOS, "launchd plists validate the maintainer's macOS deploy paths")
-    def test_launchd_plists_are_valid_and_log_to_data_logs(self):
-        for path in sorted((ROOT / "deploy" / "launchd").glob("*.plist")):
+    def test_launchd_plists_are_valid_templates_with_root_placeholder(self):
+        # The templates must never bake in a machine-specific absolute path; every
+        # repository path uses __OWQ_ROOT__ and the installer substitutes it.
+        plists = sorted((ROOT / "deploy" / "launchd").glob("*.plist"))
+        self.assertGreaterEqual(len(plists), 2)
+        for path in plists:
             with self.subTest(path=path.name):
                 payload = plistlib.loads(path.read_bytes())
                 self.assertIn("Label", payload)
-                self.assertEqual(payload["EnvironmentVariables"]["OWQ_ENV_FILE"], str(ROOT / "deploy" / "public.env"))
+                self.assertEqual(
+                    payload["EnvironmentVariables"]["OWQ_ENV_FILE"],
+                    f"{OWQ_ROOT_PLACEHOLDER}/deploy/public.env",
+                )
                 self.assertEqual(payload["WorkingDirectory"], "/tmp")
                 self.assertEqual(payload["ProgramArguments"][0:2], ["/bin/zsh", "-lc"])
-                self.assertIn(f"cd {ROOT}", payload["ProgramArguments"][2])
-                self.assertTrue(payload["StandardOutPath"].startswith(str(ROOT / "data" / "logs")))
-                self.assertTrue(payload["StandardErrorPath"].startswith(str(ROOT / "data" / "logs")))
+                self.assertIn(f"cd {OWQ_ROOT_PLACEHOLDER}", payload["ProgramArguments"][2])
+                self.assertTrue(
+                    payload["StandardOutPath"].startswith(f"{OWQ_ROOT_PLACEHOLDER}/data/logs")
+                )
+                self.assertTrue(
+                    payload["StandardErrorPath"].startswith(f"{OWQ_ROOT_PLACEHOLDER}/data/logs")
+                )
+                # No stale machine-specific absolute paths may remain anywhere.
+                self.assertNotIn("/Volumes/", path.read_text(encoding="utf-8"))
+
+    def test_launchd_installer_substitutes_root_placeholder(self):
+        text = (ROOT / "deploy" / "install-launchd.sh").read_text(encoding="utf-8")
+        self.assertIn(OWQ_ROOT_PLACEHOLDER, text)
+        self.assertIn("${ROOT_DIR}", text)
 
     def test_launchd_installer_uses_private_runtime_copies(self):
         text = (ROOT / "deploy" / "install-launchd.sh").read_text(encoding="utf-8")
