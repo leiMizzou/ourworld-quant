@@ -8,8 +8,9 @@ from __future__ import annotations
 import pandas as pd
 
 from ..utils import bare_code, log, normalize_code, polite_sleep, retry
-from .base import BAR_COLUMNS, STOCK_COLUMNS, DataSource
+from .base import BAR_COLUMNS, STOCK_COLUMNS, VALID_ADJUST, DataSource
 
+# 标准 adjust → AkShare 参数(none 对应空串)
 _ADJ_MAP = {"hfq": "hfq", "qfq": "qfq", "none": ""}
 
 # AkShare 中文列 → 标准列
@@ -61,10 +62,12 @@ class AkShareSource(DataSource):
 
     @retry
     def get_daily_bars(self, code, start, end=None, adjust="hfq") -> pd.DataFrame:
+        if adjust not in VALID_ADJUST:  # 非法口径直接报错,绝不静默映射后按原标签落库
+            raise ValueError(f"非法 adjust: {adjust!r},应为 {sorted(VALID_ADJUST)}")
         end = end or "20991231"
         raw = self._ak.stock_zh_a_hist(
             symbol=bare_code(code), period="daily",
-            start_date=start, end_date=end, adjust=_ADJ_MAP.get(adjust, "hfq"),
+            start_date=start, end_date=end, adjust=_ADJ_MAP[adjust],
         )
         polite_sleep()
         if raw is None or raw.empty:

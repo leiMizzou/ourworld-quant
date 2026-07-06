@@ -47,19 +47,55 @@ def upsert_stock_basic(df: pd.DataFrame) -> int:
     return len(df)
 
 
-def upsert_bars(df: pd.DataFrame) -> int:
+def upsert_bars(df: pd.DataFrame, replace: bool = False) -> int:
+    """入库日线。批内先按主键去重(避免 DuckDB 主键冲突直接抛错)。
+
+    replace=True 时(全量重取场景),同一事务内先删除批内出现的 (code, adjust)
+    的旧行再插入,避免旧复权基准/旧脏数据残留。
+    """
     if df is None or df.empty:
         return 0
     df = df.copy()
     df["date"] = pd.to_datetime(df["date"])
+    df = df.drop_duplicates(["code", "date", "adjust"], keep="last")
     with connect() as con:
         con.execute(_SCHEMA)
         con.register("t", df)
-        con.execute(
-            "INSERT OR REPLACE INTO daily_bars "
-            "SELECT code,date,open,high,low,close,volume,amount,adjust,source FROM t"
-        )
+        con.execute("BEGIN TRANSACTION")
+        try:
+            if replace:
+                con.execute(
+                    "DELETE FROM daily_bars WHERE EXISTS ("
+                    "  SELECT 1 FROM t"
+                    "  WHERE t.code = daily_bars.code AND t.adjust = daily_bars.adjust)"
+                )
+            con.execute(
+                "INSERT OR REPLACE INTO daily_bars "
+                "SELECT code,date,open,high,low,close,volume,amount,adjust,source FROM t"
+            )
+            con.execute("COMMIT")
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
     return len(df)
+
+
+def latest_dates(adjust: str = "hfq") -> dict:
+    """一次性查询某复权口径下所有股票已落库的日期范围,避免每股开一次连接。
+
+    返回 {code: (min_date, max_date)};库/表不存在时返回空 dict。
+    """
+    if not config.DB_PATH.exists():
+        return {}
+    with connect(read_only=True) as con:
+        try:
+            rows = con.execute(
+                "SELECT code, min(date), max(date) FROM daily_bars WHERE adjust=? GROUP BY code",
+                [adjust],
+            ).fetchall()
+        except duckdb.CatalogException:  # 表还没建
+            return {}
+    return {r[0]: (r[1], r[2]) for r in rows}
 
 
 def latest_date(code: str, adjust: str = "hfq"):
@@ -88,7 +124,9 @@ def load_bars(codes=None, start=None, end=None, adjust: str = "hfq") -> pd.DataF
     q = "SELECT * FROM daily_bars WHERE adjust=?"
     params = [adjust]
     if codes:
+        from .utils import normalize_code
         codes = [codes] if isinstance(codes, str) else list(codes)
+        codes = [normalize_code(c) for c in codes]  # 裸代码也能命中库内 000001.SZ
         q += f" AND code IN ({','.join(['?'] * len(codes))})"
         params += codes
     if start:
