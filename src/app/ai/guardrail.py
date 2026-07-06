@@ -57,6 +57,54 @@ _GUARANTEE_RE = re.compile("|".join(re.escape(v) for v in _GUARANTEE_VERBS))
 
 _PROXIMITY = 24  # chars between a ticker and an intent verb to count as a stock tip
 
+# 常见 A 股股票简称兜底词典:护栏不能只认数字代码,「建议买入贵州茅台」这类
+# 名称荐股同样是荐股。外部可用 set_stock_names() 注入完整名单(如 market_prices
+# 表),没有名单时这个高频简称词典兜底。
+_DEFAULT_STOCK_NAMES: tuple[str, ...] = (
+    "贵州茅台", "茅台", "五粮液", "山西汾酒", "泸州老窖", "洋河股份",
+    "宁德时代", "比亚迪", "隆基绿能", "阳光电源", "通威股份", "汇川技术",
+    "中国平安", "平安银行", "招商银行", "招行", "兴业银行", "工商银行", "工行",
+    "建设银行", "农业银行", "中国银行", "中信证券", "东方财富",
+    "恒瑞医药", "药明康德", "迈瑞医疗", "爱尔眼科", "片仔癀",
+    "海天味业", "伊利股份", "牧原股份", "金龙鱼", "中国中免",
+    "美的集团", "格力电器", "海尔智家", "万科", "保利发展",
+    "紫金矿业", "中国神华", "长江电力", "中国石油", "三一重工",
+    "立讯精密", "京东方", "韦尔股份", "北方华创", "中芯国际", "国电南瑞", "顺丰控股",
+)
+# 运行时注入的外部名单(set_stock_names);与内置词典合并使用。
+_EXTRA_STOCK_NAMES: set[str] = set()
+_NAME_RE: re.Pattern | None = None  # 惰性构建的名称匹配正则缓存
+
+
+def set_stock_names(names) -> None:
+    """注入股票名称名单(如 data_bridge 同步的 market_prices.name 列)。
+
+    传 None / 空可清空注入名单,回到内置词典。过短(<2 字)或纯代码样式的
+    条目会被丢弃,避免误杀。"""
+    global _EXTRA_STOCK_NAMES, _NAME_RE
+    cleaned = set()
+    for item in names or []:
+        text = str(item or "").strip()
+        if len(text) >= 2 and not text.isdigit() and not _TICKER_SUFFIXED.fullmatch(text):
+            cleaned.add(text)
+    _EXTRA_STOCK_NAMES = cleaned
+    _NAME_RE = None  # 名单变化后重建正则
+
+
+def _stock_name_re() -> re.Pattern:
+    global _NAME_RE
+    if _NAME_RE is None:
+        names = sorted(set(_DEFAULT_STOCK_NAMES) | _EXTRA_STOCK_NAMES, key=len, reverse=True)
+        _NAME_RE = re.compile("|".join(re.escape(n) for n in names))
+    return _NAME_RE
+
+
+# 价格预测/目标价模式:预测动词紧跟「数字+元/块」(如 目标价 15 元 / 涨到 20 块)。
+# 刻意要求紧邻,避免「我看到你的成本是 1082 元」这类叙述被误杀。
+_PRICE_TARGET_RE = re.compile(
+    r"(?:目标价|目标位|涨到|涨至|冲到|上看|站上|看到)(?:位)?\s*(?:是|为|在)?\s*\d+(?:\.\d+)?\s*[元块]"
+)
+
 BLOCKED_MESSAGE = (
     "(这部分内容触发了合规过滤,已不予展示。)\n\n"
     "我不能针对具体标的给出买卖建议或收益预测。不过我可以换个角度帮你:"
@@ -71,8 +119,21 @@ def _ticker_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-def scan_output(text: str) -> dict:
-    """Return {'blocked': bool, 'reasons': [str]} for a model output string."""
+def _near_intent(subject_spans: list[tuple[int, int]], intent_spans: list[tuple[int, int]]) -> bool:
+    """subject(代码/名称)与意图动词在 _PROXIMITY 距离内共现即视为荐股。"""
+    for ts, te in subject_spans:
+        for vs, ve in intent_spans:
+            # proximity: verb overlaps or sits within _PROXIMITY chars of the subject
+            if vs <= te + _PROXIMITY and ve >= ts - _PROXIMITY:
+                return True
+    return False
+
+
+def scan_output(text: str, extra_names=None) -> dict:
+    """Return {'blocked': bool, 'reasons': [str]} for a model output string.
+
+    extra_names: 本次扫描临时追加的股票名称名单(与 set_stock_names 注入的
+    全局名单、内置词典合并),供调用方直接传 db 里的名称列表。"""
     reasons: list[str] = []
     body = text or ""
 
@@ -81,23 +142,32 @@ def scan_output(text: str) -> dict:
         reasons.append("return_guarantee:" + ",".join(guarantee_hits))
 
     intent_spans = [m.span() for m in _INTENT_RE.finditer(body)]
-    ticker_spans = _ticker_spans(body)
-    for ts, te in ticker_spans:
-        for vs, ve in intent_spans:
-            # proximity: verb overlaps or sits within _PROXIMITY chars of the ticker
-            if vs <= te + _PROXIMITY and ve >= ts - _PROXIMITY:
-                reasons.append("ticker_with_intent")
-                break
-        if "ticker_with_intent" in reasons:
-            break
+    if _near_intent(_ticker_spans(body), intent_spans):
+        reasons.append("ticker_with_intent")
+
+    # 名称荐股与代码荐股同等对待:名称 + 意图动词近距离共现即拦截。
+    name_spans = [m.span() for m in _stock_name_re().finditer(body)]
+    if extra_names:
+        extra = [str(n).strip() for n in extra_names if str(n or "").strip()]
+        extra = [n for n in extra if len(n) >= 2 and not n.isdigit()]
+        if extra:
+            extra_re = re.compile("|".join(re.escape(n) for n in sorted(set(extra), key=len, reverse=True)))
+            name_spans += [m.span() for m in extra_re.finditer(body)]
+    if _near_intent(name_spans, intent_spans):
+        reasons.append("stock_name_with_intent")
+
+    # 目标价/价格预测模式(如「目标价 15 元」「涨到 20 块」),不依赖具体标的。
+    price_hits = sorted({m.group(0) for m in _PRICE_TARGET_RE.finditer(body)})
+    if price_hits:
+        reasons.append("price_target:" + ",".join(price_hits))
 
     return {"blocked": bool(reasons), "reasons": reasons}
 
 
-def filter_output(text: str) -> dict:
+def filter_output(text: str, extra_names=None) -> dict:
     """Apply the guardrail. Returns:
     {'blocked', 'reasons', 'text'} where text is safe to display (blocked → canned message)."""
-    result = scan_output(text)
+    result = scan_output(text, extra_names=extra_names)
     if result["blocked"]:
         return {"blocked": True, "reasons": result["reasons"], "text": BLOCKED_MESSAGE}
     return {"blocked": False, "reasons": [], "text": text or ""}

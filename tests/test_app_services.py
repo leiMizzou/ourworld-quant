@@ -12,8 +12,13 @@ class AppServicesTest(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.con = db.bootstrap(Path(self.tmpdir.name) / "app.sqlite")
+        # 多个用例沿用"首个注册用户是管理员"的便捷方式;该回退现在默认关闭,
+        # 测试里显式开启(生产/公网信号下依旧无效,见 is_admin 专项用例)。
+        self.env_patcher = patch.dict("os.environ", {"OWQ_ALLOW_FIRST_USER_ADMIN": "1"}, clear=False)
+        self.env_patcher.start()
 
     def tearDown(self):
+        self.env_patcher.stop()
         self.con.close()
         self.tmpdir.cleanup()
 
@@ -417,7 +422,13 @@ class AppServicesTest(unittest.TestCase):
         first_user = services.get_user(self.con, first)
         second_user = services.get_user(self.con, second)
 
+        # 首用户回退默认关闭:未显式开启开关时任何人都不是管理员。
         with patch.dict("os.environ", {}, clear=True):
+            self.assertFalse(services.is_admin(self.con, first_user))
+            self.assertFalse(services.is_admin(self.con, second_user))
+
+        # 本地开发显式设置 OWQ_ALLOW_FIRST_USER_ADMIN=1 才启用首用户回退。
+        with patch.dict("os.environ", {"OWQ_ALLOW_FIRST_USER_ADMIN": "1"}, clear=True):
             self.assertTrue(services.is_admin(self.con, first_user))
             self.assertFalse(services.is_admin(self.con, second_user))
 
@@ -435,11 +446,20 @@ class AppServicesTest(unittest.TestCase):
         first_user = services.get_user(self.con, first)
         second_user = services.get_user(self.con, second)
 
-        with patch.dict("os.environ", {"OWQ_PUBLIC_BASE_URL": "https://quant.example"}, clear=True):
+        # 即使显式开启开关,公网 / 生产信号下首用户回退也必须失效。
+        with patch.dict(
+            "os.environ",
+            {"OWQ_PUBLIC_BASE_URL": "https://quant.example", "OWQ_ALLOW_FIRST_USER_ADMIN": "1"},
+            clear=True,
+        ):
             self.assertFalse(services.is_admin(self.con, first_user))
             self.assertFalse(services.is_admin(self.con, second_user))
 
-        with patch.dict("os.environ", {"OWQ_ENV": "production"}, clear=True):
+        with patch.dict(
+            "os.environ",
+            {"OWQ_ENV": "production", "OWQ_ALLOW_FIRST_USER_ADMIN": "1"},
+            clear=True,
+        ):
             self.assertFalse(services.is_admin(self.con, first_user))
             self.assertFalse(services.is_admin(self.con, second_user))
 

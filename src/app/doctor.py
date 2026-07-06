@@ -754,6 +754,15 @@ def check(con: sqlite3.Connection) -> list[dict[str, str]]:
         "公网 HTTPS 会启用 Secure Cookie" if public_base.startswith("https://") else "生产环境需要 HTTPS 或 OWQ_COOKIE_SECURE=1",
         required=prod,
     )
+    trust_proxy = env_flag("OWQ_TRUST_PROXY_HEADERS")
+    add(
+        "trust_proxy_headers",
+        (not prod) or trust_proxy,
+        "OWQ_TRUST_PROXY_HEADERS=1:信任 CF-Connecting-IP/X-Forwarded-For 取真实客户端 IP"
+        if trust_proxy
+        else "公网经 Cloudflare 等可信反代部署应设 OWQ_TRUST_PROXY_HEADERS=1,否则限流/审计取到的是反代 IP;直连部署保持 0(防伪造转发头)",
+        required=False,
+    )
     _, body_limit_ok, body_limit_detail = request_body_limit()
     add("request_body_limit", body_limit_ok, body_limit_detail, required=False)
     rate_limits_disabled = env_flag("OWQ_RATE_LIMITS_DISABLED")
@@ -830,7 +839,9 @@ def check(con: sqlite3.Connection) -> list[dict[str, str]]:
     add(
         "admin_config",
         (not prod) or bool(admin_ids or admin_openids or admin_emails),
-        "已显式配置管理员" if admin_ids or admin_openids or admin_emails else "生产环境应配置 OWQ_ADMIN_USER_IDS / OWQ_ADMIN_EMAILS",
+        "已显式配置管理员"
+        if admin_ids or admin_openids or admin_emails
+        else "生产环境应配置 OWQ_ADMIN_USER_IDS / OWQ_ADMIN_EMAILS;首用户管理员回退默认关闭,仅本地开发可用 OWQ_ALLOW_FIRST_USER_ADMIN=1 显式开启",
         required=prod,
     )
     admin_access_ok, admin_access_detail = configured_admin_access_check(con, email_configured, email_dev_auth)

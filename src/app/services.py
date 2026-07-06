@@ -1252,13 +1252,16 @@ def _env_flag(name: str, default: bool = False) -> bool:
 
 
 def _first_user_admin_fallback_allowed() -> bool:
+    """首用户管理员回退:仅限本地开发环境,且必须显式设置
+    OWQ_ALLOW_FIRST_USER_ADMIN=1 才生效(默认关闭)。生产/公网一律要求
+    OWQ_ADMIN_USER_IDS / OWQ_ADMIN_OPENIDS / OWQ_ADMIN_EMAILS 显式配置。"""
     env = os.getenv("OWQ_ENV", "").strip().lower()
     public_base = os.getenv("OWQ_PUBLIC_BASE_URL", "").strip()
     if env in {"prod", "production"} or _env_flag("OWQ_ENV_PRODUCTION"):
         return False
     if public_base:
         return False
-    return True
+    return _env_flag("OWQ_ALLOW_FIRST_USER_ADMIN")
 
 
 def is_admin(con: sqlite3.Connection, user) -> bool:

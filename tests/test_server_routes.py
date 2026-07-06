@@ -36,6 +36,9 @@ class ServerRoutesTest(unittest.TestCase):
                 "CLOUDFLARE_ACCOUNT_ID": "",
                 "CLOUDFLARE_API_TOKEN": "",
                 "OWQ_SMTP_HOST": "",
+                # 路由测试沿用"首个用户当管理员"的便捷方式;该回退现在默认关闭,
+                # 必须显式开启(生产/公网仍然无效,见 services.is_admin)。
+                "OWQ_ALLOW_FIRST_USER_ADMIN": "1",
             },
             clear=False,
         )
@@ -3202,10 +3205,12 @@ class ServerRoutesTest(unittest.TestCase):
         with patch("src.app.server.time.time", return_value=1011):
             self.assertIsNone(verify_cookie(cookie))
 
-    def test_legacy_session_cookie_still_verifies_during_transition(self):
+    def test_legacy_v1_session_cookie_is_rejected(self):
+        # legacy v1({id}:{sig})没有过期时间,一旦泄露即永久有效;签发方早已移除,
+        # 即使签名合法也必须拒绝,持有者强制重新登录。
         sig = hmac.new(SECRET.encode(), b"42", hashlib.sha256).hexdigest()
 
-        self.assertEqual(verify_cookie(f"42:{sig}"), 42)
+        self.assertIsNone(verify_cookie(f"42:{sig}"))
 
     def test_email_magic_link_can_only_be_used_once(self):
         token, _ = self.start_registration(email="once@example.com")
