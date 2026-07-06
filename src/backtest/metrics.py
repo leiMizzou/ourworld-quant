@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-TRADING_DAYS = 252
+TRADING_DAYS = 243  # A 股年均约 243 个交易日(非美股 252);engine 年化同样引用此常量
 
 
 def drawdown_series(equity: pd.Series) -> pd.Series:
