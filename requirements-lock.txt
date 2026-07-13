@@ -157,7 +157,7 @@ typing-extensions==4.16.0
     #   aiosignal
     #   beautifulsoup4
     #   edge-tts
-tzdata==2026.2 ; sys_platform == 'emscripten' or sys_platform == 'win32'
+tzdata==2026.3 ; sys_platform == 'emscripten' or sys_platform == 'win32'
     # via pandas
 urllib3==2.7.0
     # via
