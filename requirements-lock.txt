@@ -144,7 +144,7 @@ tabulate==0.10.0
     # via
     #   akshare
     #   edge-tts
-tqdm==4.68.3
+tqdm==4.68.4
     # via
     #   ourworld-quant (pyproject.toml)
     #   akshare
